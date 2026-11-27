@@ -5,6 +5,8 @@
   </picture>
 </p>
 
+[![CI](https://github.com/YOUR-USERNAME/chews/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR-USERNAME/chews/actions/workflows/ci.yml)
+
 Chews helps a group of friends decide where to eat in a few minutes. Everyone adds the spots they want, swipes yes, no or veto on a shared deck, and votes on the finalists.
 
 **[Try the live demo](https://YOUR-DEMO-URL)** · [Architecture](docs/ARCHITECTURE.md) · [Product spec](docs/SPEC.md)
