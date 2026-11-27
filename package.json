@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "rls:check": "node --env-file=.env.local --disable-warning=ExperimentalWarning scripts/rls-check.mts"
+    "rls:check": "node --env-file=.env.local --disable-warning=ExperimentalWarning scripts/rls-check.mts",
+    "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
