@@ -46,3 +46,6 @@ next-env.d.ts
 
 # claude code personal settings
 .claude/settings.local.json
+
+# local MCP config (names the Supabase project)
+.mcp.json
