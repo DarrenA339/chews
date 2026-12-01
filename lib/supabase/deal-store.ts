@@ -1,6 +1,7 @@
 import "server-only";
 import type { DealStore } from "@/lib/deal";
 import { supabaseAdmin } from "./admin";
+import { nullable } from "./rpc";
 
 /** The DealStore over the secret-key client. */
 export function adminDealStore(admin = supabaseAdmin()): DealStore {
@@ -43,72 +44,34 @@ export function adminDealStore(admin = supabaseAdmin()): DealStore {
       return data;
     },
 
-    async claimBatch(sessionId, expect, next) {
+    async commitDeal(sessionId, expect, commit) {
+      const { data, error } = await admin.rpc("commit_deal", {
+        p_session_id: sessionId,
+        p_from: expect.status,
+        p_batch: expect.batch,
+        p_search_body: commit.searchBody,
+        p_page_token: nullable(commit.pageToken),
+        p_filters: commit.filters,
+        p_fresh: commit.fresh,
+        p_pool: commit.pool,
+        p_adds: commit.adds,
+        p_yes: commit.yes,
+        p_idle: commit.idle,
+      });
+      if (error) throw error;
+      return data;
+    },
+
+    async saveFilters(sessionId, expect, filters) {
       const { data, error } = await admin
         .from("sessions")
-        .update(next)
+        .update({ filters, search_body: null, page_token: null })
         .eq("id", sessionId)
         .eq("status", expect.status)
         .eq("batch", expect.batch)
         .select("id");
       if (error) throw error;
       return data.length > 0;
-    },
-
-    async dealAdds(sessionId, placeIds, batch) {
-      const { error } = await admin
-        .from("restaurants")
-        .update({ batch })
-        .eq("session_id", sessionId)
-        .eq("source", "member")
-        .in("place_id", placeIds)
-        .is("batch", null);
-      if (error) throw error;
-    },
-
-    async insertSuggestions(rows) {
-      const { error } = await admin
-        .from("restaurants")
-        .upsert(rows, { onConflict: "session_id,place_id", ignoreDuplicates: true });
-      if (error) throw error;
-    },
-
-    async dealPool(sessionId, rows, batch) {
-      for (const row of rows) {
-        const { error } = await admin
-          .from("restaurants")
-          .update({ batch, data: row.data })
-          .eq("session_id", sessionId)
-          .eq("place_id", row.place_id)
-          .eq("source", "suggested")
-          .is("batch", null);
-        if (error) throw error;
-      }
-    },
-
-    async recordYes(rows) {
-      const { error } = await admin.from("swipes").upsert(
-        rows.map((row) => ({ ...row, value: "yes" as const })),
-        { onConflict: "session_id,user_id,place_id", ignoreDuplicates: true },
-      );
-      if (error) throw error;
-    },
-
-    async resetDoneSwiping(sessionId) {
-      const { error } = await admin
-        .from("members")
-        .update({ done_swiping: false })
-        .eq("session_id", sessionId);
-      if (error) throw error;
-    },
-
-    async markDoneSwiping(sessionId, userIds) {
-      const { error } = await admin
-        .from("members")
-        .update({ done_swiping: true })
-        .eq("session_id", sessionId)
-        .in("user_id", userIds);
-      if (error) throw error;
     },
   };
 }

@@ -30,8 +30,13 @@ type Args = {
  * refetches everything once, so nothing that happened between the server
  * render and the socket opening is missed.
  *
- * When the session leaves the lobby (or disappears), the server gate owns the
- * next view, so this calls router.refresh() and lets it decide.
+ * When the session's status changes (or the session disappears), the server
+ * gate owns the next view, so this calls router.refresh() and lets it decide.
+ * "Changes" means against the last session this hook saw, not the one it
+ * mounted with: the gate can hand back the same screen (a deal that lands
+ * before the refresh reads the session), and from then on a comparison with
+ * the mount-time status would refresh on every session event. The row is
+ * always stored too, so a screen that stays up has the current batch.
  *
  * `adds` is not in the publication (and a member only reads their own rows),
  * so after the viewer's own add or remove the screen calls
@@ -53,6 +58,7 @@ export function useSessionLive({
   const [restaurants, setRestaurants] = useState<RestaurantRow[]>(initialRestaurants);
   const [myAddIds, setMyAddIds] = useState<ReadonlySet<string>>(() => new Set(initialMyAddIds));
   const [connected, setConnected] = useState(true);
+  /** The status of the last session row this hook saw. */
   const statusRef = useRef(initialSession.status);
 
   const refetchSession = useCallback(async () => {
@@ -62,12 +68,16 @@ export function useSessionLive({
       .eq("id", sessionId)
       .maybeSingle();
     if (error) return;
-    if (!data || data.status !== statusRef.current) {
-      // Gone, or moved on: the server picks the next view.
+    if (!data) {
+      // Gone: the server picks the next view.
       router.refresh();
       return;
     }
+    const moved = data.status !== statusRef.current;
+    statusRef.current = data.status;
     setSession(data);
+    // Moved on: the server picks the next view. Once per change, not once per event.
+    if (moved) router.refresh();
   }, [router, sessionId, supabase]);
 
   const refetchMembers = useCallback(async () => {

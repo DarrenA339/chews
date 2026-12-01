@@ -1,4 +1,4 @@
-import type { Json, Tables, TablesInsert } from "@/lib/database.types";
+import type { Json, Tables } from "@/lib/database.types";
 import {
   autoYes,
   deckSearchBody,
@@ -34,16 +34,31 @@ export type DealSession = Pick<
 >;
 
 export type RestaurantLite = Pick<Tables<"restaurants">, "place_id" | "source" | "batch">;
-export type RestaurantInsert = TablesInsert<"restaurants">;
-export type YesRow = { session_id: string; user_id: string; place_id: string };
+export type YesRow = { user_id: string; place_id: string };
 /** A suggestion kept from an earlier search and not dealt yet (a restaurants row with no batch). */
 export type PoolRow = { place_id: string; data: Json };
+/** A suggestion new to the session: dealt in this batch, or a spare for the pool. */
+export type FreshRow = { place_id: string; data: Json; dealt: boolean; created_at: string };
 
-export type BatchClaim = {
-  status: Tables<"sessions">["status"];
-  batch: number;
-  search_body: Json | null;
-  page_token: string | null;
+/** Where a deal starts: Start, the host's "Deal N more" or widen, or the tally's automatic next batch. */
+export type DealFrom = "lobby" | "deciding" | "swiping";
+
+/** Everything one deal writes. The store commits it together with the claim or not at all. */
+export type DealCommit = {
+  searchBody: Json | null;
+  pageToken: string | null;
+  /** The filters to save with this deal (widen), or null to leave them as they are. */
+  filters: Json | null;
+  /** New suggestion rows: the dealt ones get the new batch, the spares none (the pool). */
+  fresh: FreshRow[];
+  /** Pooled suggestions dealt now, with the data that carries their photo. */
+  pool: PoolRow[];
+  /** The group's undealt adds in this batch. */
+  adds: string[];
+  /** Each adder's automatic yes; swipes that already exist are left alone. */
+  yes: YesRow[];
+  /** Members with nothing to swipe in this batch: done already. Everyone else starts not done. */
+  idle: string[];
 };
 
 /** The database side of dealing, small enough to fake in memory (lib/supabase/deal-store.ts is real). */
@@ -53,24 +68,20 @@ export type DealStore = {
   listMemberIds(sessionId: string): Promise<string[]>;
   /** The undealt suggestions (source suggested, no batch), oldest first. */
   listPool(sessionId: string): Promise<PoolRow[]>;
-  /** Moves the session on only if it is still where we read it; false when someone else got there first. */
-  claimBatch(
-    sessionId: string,
-    expect: { status: Tables<"sessions">["status"]; batch: number },
-    next: BatchClaim,
-  ): Promise<boolean>;
-  /** Stamps the batch number on undealt adds. */
-  dealAdds(sessionId: string, placeIds: string[], batch: number): Promise<void>;
-  /** New suggestion rows: dealt ones carry the batch, spare ones none (the pool). */
-  insertSuggestions(rows: RestaurantInsert[]): Promise<void>;
-  /** Pooled suggestions dealt now: the batch number and the data with its photo. */
-  dealPool(sessionId: string, rows: PoolRow[], batch: number): Promise<void>;
-  /** Each adder's automatic yes; rows that already exist are left alone. */
-  recordYes(rows: YesRow[]): Promise<void>;
-  /** A new batch: nobody is done with it yet. */
-  resetDoneSwiping(sessionId: string): Promise<void>;
-  /** Members with nothing to swipe in this batch are done with it already. */
-  markDoneSwiping(sessionId: string, userIds: string[]): Promise<void>;
+  /**
+   * The whole deal in one transaction (the commit_deal SQL function): moves the
+   * session to swiping on batch `expect.batch + 1` only if it is still where we
+   * read it, and with that claim writes the cards, the yeses and the done
+   * flags and drops the finalists. False when someone else got there first;
+   * a throw means nothing was written.
+   */
+  commitDeal(sessionId: string, expect: { status: DealFrom; batch: number }, commit: DealCommit): Promise<boolean>;
+  /**
+   * Saves new filters and restarts the search (no stored body or page
+   * token), only while the session is still where we read it. For a wider
+   * search that found nothing to deal: one conditional update, no batch.
+   */
+  saveFilters(sessionId: string, expect: { status: DealFrom; batch: number }, filters: Json): Promise<boolean>;
 };
 
 /** What dealing needs from Google (lib/places/google.ts, or vi.fn() in tests). */
@@ -86,8 +97,15 @@ export type DealInput = {
   session: DealSession;
   /** The host's rough location, the fallback center for a session without one. */
   hostLocation: LatLng | null;
-  /** Start (lobby → batch 1) rather than the next batch while swiping. */
-  start: boolean;
+  /** The status this deal leaves: lobby for Start (batch 1), deciding or swiping for a later batch. */
+  from: DealFrom;
+  /**
+   * Widen: `session.filters` are new and not saved yet. They are saved in the
+   * same commit as the batch, so a deal that fails leaves the old filters. If
+   * the wider search finds nothing to deal they are saved on their own, so
+   * the next widen moves one step further instead of repeating this one.
+   */
+  saveFilters?: boolean;
 };
 
 export type DealResult =
@@ -143,19 +161,20 @@ function isRecord(value: Json): value is { [key: string]: Json | undefined } {
  *   3. one photo per suggestion dealt (never for the pool), each adder's
  *      automatic yes on their dealt adds, the batch number stamped on, done
  *      flags reset (a member whose batch is all their own adds is done
- *      already), and the session moved to swiping with a conditional update
- *      so two taps deal once. Batch 1 comes from the lobby; later batches
- *      from deciding.
+ *      already), and the session moved to swiping. All of it is one commit
+ *      behind a conditional check on the status and batch we read, so two
+ *      taps deal once and a failed write leaves nothing half-dealt. Batch 1
+ *      comes from the lobby; later batches from deciding (the host) or
+ *      straight from swiping (the tally).
  *
- * Google is called before the claim, so a lost race costs at most one
- * search's worth of calls and never writes a second batch.
+ * Everything is read and Google is called before the commit, so a lost race
+ * or a failed call costs at most one search's worth of calls and writes
+ * nothing: the retry starts from the same session.
  */
 export async function dealBatch(deps: DealDeps, input: DealInput): Promise<DealResult> {
   const { store, places } = deps;
-  const { session, hostLocation, start } = input;
-  if (start && session.status !== "lobby") return { ok: false, code: "not_lobby" };
-  // Later batches come from deciding: the host's "Deal N more", or the tally finding no finalists.
-  if (!start && session.status !== "deciding") return { ok: false, code: "not_swiping" };
+  const { session, hostLocation, from, saveFilters = false } = input;
+  if (session.status !== from) return { ok: false, code: from === "lobby" ? "not_lobby" : "not_swiping" };
   const batch = session.batch + 1;
   const size = session.batch_size;
   const mix = session.deck_mix;
@@ -227,7 +246,10 @@ export async function dealBatch(deps: DealDeps, input: DealInput): Promise<DealR
   const batchAdds = queue.slice(0, split.adds);
   const picked = candidates.slice(0, split.suggestions);
   const spare = candidates.slice(split.suggestions).filter((c) => !c.pooled);
-  if (batchAdds.length + picked.length === 0) return { ok: false, code: "nothing_to_deal" };
+  if (batchAdds.length + picked.length === 0) {
+    if (saveFilters) await store.saveFilters(session.id, { status: from, batch: session.batch }, session.filters);
+    return { ok: false, code: "nothing_to_deal" };
+  }
 
   // One photo per card dealt; a failed photo is a blank tile, never a lost card.
   // The pool keeps only the photo's name, so a card nobody sees costs nothing.
@@ -247,44 +269,45 @@ export async function dealBatch(deps: DealDeps, input: DealInput): Promise<DealR
     }
   });
 
-  const claimed = await store.claimBatch(
-    session.id,
-    { status: session.status, batch: session.batch },
-    { status: "swiping", batch, search_body: writeSearchBody(state), page_token: state.pageToken },
-  );
-  if (!claimed) return { ok: false, code: "conflict" };
-
   // New rows keep Google's order (confirmed matches first) through created_at:
   // the pool is dealt oldest first, and a single insert would stamp them all alike.
   const now = Date.now();
   const dealtFresh = withPhotos.filter((c) => !c.pooled);
   const fresh = [...dealtFresh, ...spare].map(
-    (candidate, index): RestaurantInsert => ({
-      session_id: session.id,
+    (candidate, index): FreshRow => ({
       place_id: candidate.placeId,
-      source: "suggested",
-      batch: index < dealtFresh.length ? batch : null,
       data: candidate.data,
+      dealt: index < dealtFresh.length,
       created_at: new Date(now + index).toISOString(),
     }),
   );
-  const fromPool = withPhotos.filter((c) => c.pooled).map((c) => ({ place_id: c.placeId, data: c.data }));
-  if (fresh.length) await store.insertSuggestions(fresh);
-  if (fromPool.length) await store.dealPool(session.id, fromPool, batch);
-  if (batchAdds.length) await store.dealAdds(session.id, batchAdds, batch);
-  const yes = autoYes(batchAdds, adds).map((row) => ({ session_id: session.id, ...row }));
-  if (yes.length) await store.recordYes(yes);
-  await store.resetDoneSwiping(session.id);
+  const pool = withPhotos.filter((c) => c.pooled).map((c) => ({ place_id: c.placeId, data: c.data }));
 
   // A member whose batch is only their own adds has nothing to swipe. Someone
   // still has to finish the batch from their phone for the tally to run, so
   // this never marks the whole group.
   const suggestions = withPhotos.map((c) => c.placeId);
-  const idle = nothingToSwipe([...batchAdds, ...suggestions], adds);
+  let idle = nothingToSwipe([...batchAdds, ...suggestions], adds);
   if (idle.length) {
     const memberIds = await store.listMemberIds(session.id);
-    if (memberIds.some((id) => !idle.includes(id))) await store.markDoneSwiping(session.id, idle);
+    if (!memberIds.some((id) => !idle.includes(id))) idle = [];
   }
+
+  const won = await store.commitDeal(
+    session.id,
+    { status: from, batch: session.batch },
+    {
+      searchBody: writeSearchBody(state),
+      pageToken: state.pageToken,
+      filters: saveFilters ? session.filters : null,
+      fresh,
+      pool,
+      adds: batchAdds,
+      yes: autoYes(batchAdds, adds),
+      idle,
+    },
+  );
+  if (!won) return { ok: false, code: "conflict" };
 
   return { ok: true, batch, adds: batchAdds, suggestions, exhausted };
 }

@@ -11,9 +11,12 @@ export type RankStore = {
   /** The ballots in so far, as stored: {pick}, {ordering}, or {votes}. */
   listBallots(sessionId: string): Promise<Json[]>;
   getFinalists(sessionId: string): Promise<string[] | null>;
-  saveResult(row: ResultRow): Promise<void>;
-  /** ranking → done, only while the session is still ranking; false when someone else got there first. */
-  claimDone(sessionId: string): Promise<boolean>;
+  /**
+   * ranking → done with the result, in one transaction (the commit_ranking
+   * SQL function), only while the session is still ranking. False when
+   * someone else got there first, and then nothing is written.
+   */
+  commitRanking(row: ResultRow): Promise<boolean>;
 };
 
 export type RankSession = { id: string; status: string; voting_method: Method };
@@ -44,9 +47,11 @@ export function toBallot(method: Method, payload: Json): Ballot {
  * Ends the final round (docs/SPEC.md "Voting design" steps 4 and 5): the
  * ballots in so far are scored in the session's method, ties break by the
  * swipe round's yeses, then rating, then the session-seeded coin flip, and
- * the result is written before the session moves to done behind the
- * conditional status update. Members without a ballot are simply left out,
- * which is what the host's "Decide without" relies on.
+ * the result is written in the same commit that moves the session to done,
+ * behind the conditional status check. So the scores are never readable
+ * while the round is open, and when the last ballot and the host's "Decide
+ * without" race, the loser writes nothing. Members without a ballot are
+ * simply left out, which is what "Decide without" relies on.
  */
 export async function finishRanking(store: RankStore, session: RankSession): Promise<RankResult> {
   if (session.status !== "ranking") return { ok: false, code: "not_ranking" };
@@ -66,13 +71,13 @@ export async function finishRanking(store: RankStore, session: RankSession): Pro
   const scores = score(session.voting_method, ballots, finalists);
   const order = pickWinner(scores, yesCounts, ratings, session.id);
 
-  await store.saveResult({
+  const won = await store.commitRanking({
     session_id: session.id,
     finalists: order,
     scores,
     winner_place_id: order[0] ?? null,
     runner_up_place_id: order[1] ?? null,
   });
-  if (!(await store.claimDone(session.id))) return { ok: false, code: "conflict" };
+  if (!won) return { ok: false, code: "conflict" };
   return { ok: true, order, scores };
 }

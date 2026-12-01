@@ -2,6 +2,7 @@ import "server-only";
 import type { RankStore } from "@/lib/finish-ranking";
 import { readRestaurantData } from "@/lib/restaurants";
 import { supabaseAdmin } from "./admin";
+import { nullable } from "./rpc";
 
 /** The RankStore over the secret-key client. */
 export function adminRankStore(admin = supabaseAdmin()): RankStore {
@@ -46,20 +47,16 @@ export function adminRankStore(admin = supabaseAdmin()): RankStore {
       return data?.finalists ?? null;
     },
 
-    async saveResult(row) {
-      const { error } = await admin.from("results").upsert(row, { onConflict: "session_id" });
+    async commitRanking(row) {
+      const { data, error } = await admin.rpc("commit_ranking", {
+        p_session_id: row.session_id,
+        p_finalists: row.finalists,
+        p_scores: row.scores,
+        p_winner: nullable(row.winner_place_id),
+        p_runner_up: nullable(row.runner_up_place_id),
+      });
       if (error) throw error;
-    },
-
-    async claimDone(sessionId) {
-      const { data, error } = await admin
-        .from("sessions")
-        .update({ status: "done" })
-        .eq("id", sessionId)
-        .eq("status", "ranking")
-        .select("id");
-      if (error) throw error;
-      return data.length > 0;
+      return data;
     },
   };
 }

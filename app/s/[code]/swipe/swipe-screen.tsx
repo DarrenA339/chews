@@ -13,11 +13,12 @@ import { BOSTON } from "@/lib/places/place";
 import { readRestaurantData, type LatLng, type RestaurantRow } from "@/lib/restaurants";
 import { supabaseBrowser } from "@/lib/supabase/browser";
 import { DetailsSheet } from "../explore/details-sheet";
-import { endSwiping, markDoneSwiping } from "../session-api";
+import { endSwiping } from "../session-api";
 import type { MapMember } from "../map-markers";
 import type { MemberView, SessionView } from "../session-types";
 import { useSessionLive } from "../use-session-live";
 import { DoneView } from "./done-view";
+import { useDoneSwiping } from "./use-done-swiping";
 import { MapStrip } from "./map-strip";
 import { SwipeCard } from "./swipe-card";
 import { SwipeWriteError, writeSwipe, type SwipeValue } from "./swipes";
@@ -169,16 +170,23 @@ export function SwipeScreen({
     return () => window.removeEventListener("keydown", handler);
   }, []);
 
-  // Finishing the deck tells the server once per batch; the members row then shows it to everyone.
-  const markDone = useEffectEvent(() => {
-    if (me?.done_swiping) return;
-    markDoneSwiping(session.id)
-      .then(() => live.refetchMembers())
-      .catch((error) => console.warn("done-swiping failed", error));
+  // The next batch can be dealt while this screen stays up (the tally deals
+  // straight from swiping), and the session row, the cards and the members
+  // are refetched separately. Until the batch's cards are here an empty deck
+  // means "not loaded yet", not "finished": a dealt batch always has a card.
+  const batchLoaded = live.restaurants.some((card) => card.batch === session.batch);
+
+  // Finishing the deck tells the server once per batch, naming the batch; the
+  // members row then shows it to everyone. A failure retries, then shows on
+  // the done screen with a way to try again.
+  const doneSend = useDoneSwiping({
+    sessionId: session.id,
+    batch: session.batch,
+    finished: done && batchLoaded,
+    serverDone: Boolean(me?.done_swiping),
+    everyoneDone: members.length > 0 && members.every((m) => m.done_swiping),
+    onSaved: live.refetchMembers,
   });
-  useEffect(() => {
-    if (done) markDone();
-  }, [done, session.batch]);
 
   if (done) {
     return (
@@ -187,8 +195,9 @@ export function SwipeScreen({
         members={members}
         userId={userId}
         total={deck.length}
+        sendError={doneSend.failed ? { retrying: doneSend.retrying, onRetry: doneSend.retry } : null}
         onEnd={async () => {
-          await endSwiping(session.id);
+          await endSwiping(session.id, session.batch);
           await live.refetchMembers();
         }}
       />

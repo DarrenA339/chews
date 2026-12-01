@@ -12,8 +12,10 @@ import { viewerLocation, visitorUser } from "@/lib/supabase/visitor";
  * (lib/deal.ts): the session's batch size split between the group's adds
  * and suggestions by its mix, one Text Search when suggestions are needed
  * (what the batch doesn't use is kept for later ones), one photo per card
- * dealt, each adder's automatic yes, and the session moved to swiping with
- * a conditional update. Realtime pushes the status change to every phone.
+ * dealt, each adder's automatic yes, and the session moved to swiping, all
+ * in one commit behind a conditional check so a second Start changes nothing
+ * and a failed write leaves the lobby as it was. Realtime pushes the status
+ * change to every phone.
  */
 export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[id]/start">) {
   const calls = new CallLog();
@@ -32,7 +34,7 @@ export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[
     const hostLocation = await viewerLocation(admin, id, user.id);
     const result = await dealBatch(
       { store: adminDealStore(admin), places: googlePlaces(calls) },
-      { session, hostLocation, start: true },
+      { session, hostLocation, from: "lobby" },
     );
     if (!result.ok) {
       switch (result.code) {

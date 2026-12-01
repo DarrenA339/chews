@@ -5,7 +5,6 @@ import { CallLog } from "@/lib/places/calls";
 import { googlePlaces } from "@/lib/places/google";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { adminDealStore } from "@/lib/supabase/deal-store";
-import { adminFinishStore } from "@/lib/supabase/finish-store";
 import { viewerLocation, visitorUser } from "@/lib/supabase/visitor";
 
 /**
@@ -14,8 +13,9 @@ import { viewerLocation, visitorUser } from "@/lib/supabase/visitor";
  * adds and suggestions in the session's mix, suggestions from the pool of
  * unused search results first, then the stored Text Search's next page,
  * then Nearby Search over smaller circles once the pages run out, deduped
- * against everything already in the session. Each batch resets everyone's done flag and drops
- * the finalists; the next tally finds new ones.
+ * against everything already in the session. Each batch resets everyone's
+ * done flag and drops the finalists (the next tally finds new ones), in the
+ * same commit that deals the cards.
  */
 export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[id]/deal">) {
   const calls = new CallLog();
@@ -34,9 +34,8 @@ export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[
     const hostLocation = await viewerLocation(admin, id, user.id);
     const result = await dealBatch(
       { store: adminDealStore(admin), places: googlePlaces(calls) },
-      { session, hostLocation, start: false },
+      { session, hostLocation, from: "deciding" },
     );
-    if (result.ok) await adminFinishStore(admin).clearResult(id);
     if (!result.ok) {
       switch (result.code) {
         case "nothing_to_deal":

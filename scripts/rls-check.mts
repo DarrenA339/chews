@@ -16,12 +16,17 @@
  *     batch_size or deck_mix from a client.
  *   - the `anon` role has no table access, and server-owned columns can't be
  *     written from a client.
+ *   - the transition commit functions (commit_deal and the rest) and
+ *     mark_done_swiping: no member and no anonymous caller can execute them,
+ *     and with the secret key a stale claim writes nothing, a commit that
+ *     fails partway rolls back whole, a done call for an old batch does
+ *     nothing, and two members finishing at once are counted in turn.
  *
  *   npm run rls:check
  *   (= node --env-file=.env.local scripts/rls-check.mts)
  *
  * Needs "Allow anonymous sign-ins" enabled on the Supabase project. Creates
- * three throwaway auth users and one session, and deletes them all at the end.
+ * three throwaway auth users and two sessions, and deletes them all at the end.
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/lib/database.types";
@@ -43,6 +48,10 @@ const ADD_B = "rls-check-add-b";
 
 const PERMISSION_DENIED = "42501";
 const CHECK_VIOLATION = "23514"; // what the veto trigger and the ballot shape check raise
+const FOREIGN_KEY_VIOLATION = "23503";
+
+/** A null argument for a SQL function: the generated Args types have no nulls, the functions take them. */
+const NONE = null as unknown as string;
 
 let failures = 0;
 
@@ -146,6 +155,7 @@ async function main() {
   );
 
   let sessionId: string | undefined;
+  let scratchId: string | undefined;
 
   try {
     // --- Setup with the secret key (what the server routes do) ---------------
@@ -853,6 +863,360 @@ async function main() {
       );
     }
 
+    // --- transition commits: one SQL function per status change --------------
+    console.log("\ntransition commit functions");
+    {
+      // A session of its own, so the checks above and below keep theirs as it is.
+      const { data: scratch, error: scratchError } = await admin
+        .from("sessions")
+        .insert({ code: randomCode(), host_id: a.id, name: "RLS check commits" })
+        .select("id")
+        .single();
+      if (scratchError) fatal("create scratch session", scratchError);
+      const scratch_id = scratch.id;
+      scratchId = scratch_id;
+      const { error: scratchMembers } = await admin.from("members").insert([
+        { session_id: scratch_id, user_id: a.id, display_name: "A", color: 1 },
+        { session_id: scratch_id, user_id: b.id, display_name: "B", color: 2 },
+      ]);
+      if (scratchMembers) fatal("create scratch members", scratchMembers);
+      const { error: scratchSpots } = await admin.from("restaurants").insert([
+        { session_id: scratch_id, place_id: ADD_A, source: "member", batch: null, data: { name: "A's add" } },
+        { session_id: scratch_id, place_id: PLACE_1, source: "suggested", batch: null, data: { name: "Pooled" } },
+      ]);
+      if (scratchSpots) fatal("create scratch restaurants", scratchSpots);
+
+      type DealArgs = Database["public"]["Functions"]["commit_deal"]["Args"];
+      const dealArgs = (overrides: Partial<DealArgs> = {}): DealArgs => ({
+        p_session_id: scratch_id,
+        p_from: "lobby",
+        p_batch: 0,
+        p_search_body: null,
+        p_page_token: NONE,
+        p_filters: null,
+        p_fresh: [],
+        p_pool: [],
+        p_adds: [ADD_A],
+        p_yes: [],
+        p_idle: [],
+        ...overrides,
+      });
+      const scratchState = async () => {
+        const [{ data: row }, { data: spots }, { data: result }] = await Promise.all([
+          admin.from("sessions").select("status, batch, page_token").eq("id", scratch_id).single(),
+          admin.from("restaurants").select("place_id, batch").eq("session_id", scratch_id).order("place_id"),
+          admin.from("results").select("finalists, winner_place_id, scores").eq("session_id", scratch_id).maybeSingle(),
+        ]);
+        return { row, spots: spots ?? [], result };
+      };
+      const untouched = (state: Awaited<ReturnType<typeof scratchState>>) =>
+        state.row?.status === "lobby" &&
+        state.row.batch === 0 &&
+        state.row.page_token === null &&
+        state.spots.length === 2 &&
+        state.spots.every((spot) => spot.batch === null);
+
+      // Nobody but the secret key may run them.
+      for (const [who, client] of [
+        ["a member", b.client],
+        ["the host", a.client],
+        ["the anon role", anonRole],
+      ] as const) {
+        const attempts = [
+          ["commit_deal", await client.rpc("commit_deal", dealArgs())],
+          [
+            "commit_batch_result",
+            await client.rpc("commit_batch_result", {
+              p_session_id: scratch_id,
+              p_batch: 0,
+              p_status: "done",
+              p_finalists: [ADD_A],
+              p_winner: ADD_A,
+              p_runner_up: NONE,
+              p_end_for_all: false,
+            }),
+          ],
+          [
+            "commit_go_with_it",
+            await client.rpc("commit_go_with_it", { p_session_id: scratch_id, p_batch: 0, p_winner: ADD_A }),
+          ],
+          [
+            "commit_ranking",
+            await client.rpc("commit_ranking", {
+              p_session_id: scratch_id,
+              p_finalists: [ADD_A],
+              p_scores: { [ADD_A]: 9 },
+              p_winner: ADD_A,
+              p_runner_up: NONE,
+            }),
+          ],
+          [
+            "mark_done_swiping",
+            await client.rpc("mark_done_swiping", { p_session_id: scratch_id, p_user_id: b.id, p_batch: 0 }),
+          ],
+        ] as const;
+        for (const [fn, { error }] of attempts) {
+          check(
+            `${who} cannot execute ${fn} (permission denied)`,
+            error?.code === PERMISSION_DENIED,
+            error ?? "no error",
+          );
+        }
+      }
+      {
+        const state = await scratchState();
+        check("those calls changed nothing", untouched(state) && state.result === null, state);
+      }
+
+      // The claim is conditional: a caller that read an old batch loses and writes nothing.
+      {
+        const { data, error } = await admin.rpc("commit_deal", dealArgs({ p_batch: 3, p_page_token: "stale" }));
+        const state = await scratchState();
+        check("a stale commit_deal reports it lost and writes nothing", !error && data === false && untouched(state), error ?? state);
+      }
+
+      // One transaction: a statement that fails after the claim undoes the claim and the cards.
+      {
+        const { error } = await admin.rpc(
+          "commit_deal",
+          dealArgs({
+            p_page_token: "half",
+            p_fresh: [{ place_id: PLACE_2, data: { name: "Fresh" }, dealt: true, created_at: new Date().toISOString() }],
+            // C is not in this session, so the automatic yes breaks the swipes foreign key.
+            p_yes: [{ user_id: c.id, place_id: ADD_A }],
+          }),
+        );
+        const state = await scratchState();
+        check(
+          "a commit_deal that fails partway is rejected (foreign key)",
+          error?.code === FOREIGN_KEY_VIOLATION,
+          error ?? "no error",
+        );
+        check("and leaves the lobby, the batch number and the cards as they were", untouched(state), state);
+      }
+
+      // The real deal: the claim, the cards, the yes and the done flags together.
+      {
+        const now = Date.now();
+        const { data, error } = await admin.rpc(
+          "commit_deal",
+          dealArgs({
+            p_search_body: { body: { textQuery: "restaurants" }, nearbyNext: 0 },
+            p_page_token: "page2",
+            p_fresh: [
+              { place_id: PLACE_2, data: { name: "Fresh" }, dealt: true, created_at: new Date(now).toISOString() },
+              { place_id: PLACE_3, data: { name: "Spare" }, dealt: false, created_at: new Date(now + 1).toISOString() },
+            ],
+            p_pool: [{ place_id: PLACE_1, data: { name: "Pooled", photoUri: "https://example.com/p.jpg" } }],
+            p_yes: [{ user_id: a.id, place_id: ADD_A }],
+            p_idle: [a.id],
+          }),
+        );
+        const state = await scratchState();
+        const batches = Object.fromEntries(state.spots.map((spot) => [spot.place_id, spot.batch]));
+        check(
+          "commit_deal deals the batch: swiping, batch 1, the page token saved",
+          !error && data === true && state.row?.status === "swiping" && state.row.batch === 1 && state.row.page_token === "page2",
+          error ?? state.row,
+        );
+        check(
+          "the add, the fresh card and the pooled card are in batch 1; the spare waits in the pool",
+          batches[ADD_A] === 1 && batches[PLACE_1] === 1 && batches[PLACE_2] === 1 && batches[PLACE_3] === null,
+          batches,
+        );
+        const { data: yes } = await admin
+          .from("swipes")
+          .select("user_id, place_id, value")
+          .eq("session_id", scratch_id);
+        check(
+          "the adder's automatic yes was recorded",
+          yes?.length === 1 && yes[0].user_id === a.id && yes[0].place_id === ADD_A && yes[0].value === "yes",
+          yes,
+        );
+        const { data: flags } = await admin
+          .from("members")
+          .select("user_id, done_swiping")
+          .eq("session_id", scratch_id);
+        const done = Object.fromEntries((flags ?? []).map((m) => [m.user_id, m.done_swiping]));
+        check("the member with nothing to swipe is done; the other is not", done[a.id] === true && done[b.id] === false, done);
+
+        const { data: again, error: againError } = await admin.rpc("commit_deal", dealArgs());
+        const after = await scratchState();
+        check(
+          "a second Start loses the claim (still batch 1)",
+          !againError && again === false && after.row?.batch === 1,
+          againError ?? after.row,
+        );
+      }
+
+      // Done swiping: only for the batch the session is on, and counted one member at a time.
+      {
+        const mark = (userId: string, batch: number) =>
+          admin.rpc("mark_done_swiping", { p_session_id: scratch_id, p_user_id: userId, p_batch: batch }).single();
+        const doneFlags = async () => {
+          const { data } = await admin.from("members").select("user_id, done_swiping").eq("session_id", scratch_id);
+          return Object.fromEntries((data ?? []).map((m) => [m.user_id, m.done_swiping]));
+        };
+
+        const { data: old, error: oldError } = await mark(b.id, 0);
+        const afterOld = await doneFlags();
+        check(
+          "mark_done_swiping for an old batch does nothing",
+          !oldError && old?.is_member === true && old.is_current === false && afterOld[b.id] === false,
+          oldError ?? { old, afterOld },
+        );
+        const { data: early } = await mark(b.id, 2);
+        check(
+          "nor for a batch that hasn't been dealt",
+          early?.is_current === false && (await doneFlags())[b.id] === false,
+          early,
+        );
+        const { data: outsider, error: outsiderError } = await mark(c.id, 1);
+        check(
+          "someone outside the session is not marked",
+          !outsiderError && outsider?.is_member === false && outsider.is_current === false,
+          outsiderError ?? outsider,
+        );
+
+        const { error: resetError } = await admin
+          .from("members")
+          .update({ done_swiping: false })
+          .eq("session_id", scratch_id);
+        if (resetError) fatal("reset scratch done flags", resetError);
+        // Sent together: without the lock each would count the other as still picking.
+        const both = await Promise.all([mark(a.id, 1), mark(b.id, 1)]);
+        const left = both.map((r) => r.data?.remaining).sort();
+        const afterBoth = await doneFlags();
+        check(
+          "two members finishing at the same moment: both are marked, and one of them is told nobody is left",
+          both.every((r) => !r.error && r.data?.is_current) &&
+            left[0] === 0 &&
+            left[1] !== undefined &&
+            left[1] <= 1 &&
+            afterBoth[a.id] === true &&
+            afterBoth[b.id] === true,
+          { left, afterBoth, errors: both.map((r) => r.error) },
+        );
+        const { data: repeat } = await mark(b.id, 1);
+        check(
+          "a repeat by a member who is already done still reports nobody left",
+          repeat?.is_current === true && repeat.remaining === 0,
+          repeat,
+        );
+
+        // Back to nobody done, so the next block's "marks everyone done" means something.
+        const { error: againError } = await admin
+          .from("members")
+          .update({ done_swiping: false })
+          .eq("session_id", scratch_id);
+        if (againError) fatal("reset scratch done flags", againError);
+      }
+
+      // Finish the batch: the status, the result row and the done flags together.
+      {
+        const result = (batch: number) => ({
+          p_session_id: scratch_id,
+          p_batch: batch,
+          p_status: "deciding" as const,
+          p_finalists: [ADD_A],
+          p_winner: NONE,
+          p_runner_up: NONE,
+          p_end_for_all: true,
+        });
+        const { data: stale, error: staleError } = await admin.rpc("commit_batch_result", result(0));
+        const before = await scratchState();
+        check(
+          "a stale commit_batch_result reports it lost and writes no result",
+          !staleError && stale === false && before.row?.status === "swiping" && before.result === null,
+          staleError ?? before,
+        );
+
+        const { data: won, error: wonError } = await admin.rpc("commit_batch_result", result(1));
+        const after = await scratchState();
+        check(
+          "commit_batch_result moves the batch to deciding with its finalists",
+          !wonError &&
+            won === true &&
+            after.row?.status === "deciding" &&
+            after.result?.finalists.join() === ADD_A &&
+            after.result.winner_place_id === null,
+          wonError ?? after,
+        );
+        const { data: flags } = await admin
+          .from("members")
+          .select("done_swiping")
+          .eq("session_id", scratch_id);
+        check(
+          "and marks everyone done when the host ended picking",
+          flags?.length === 2 && flags.every((m) => m.done_swiping),
+          flags,
+        );
+
+        const { data: again } = await admin.rpc("commit_batch_result", { ...result(1), p_finalists: [PLACE_2] });
+        const kept = await scratchState();
+        check(
+          "a second finish for the same batch loses and leaves the finalists alone",
+          again === false && kept.result?.finalists.join() === ADD_A,
+          kept.result,
+        );
+      }
+
+      // Go with it: the winner and done together, or neither.
+      {
+        const { error } = await admin.rpc("commit_go_with_it", {
+          p_session_id: scratch_id,
+          p_batch: 1,
+          p_winner: PLACE_2,
+        });
+        const state = await scratchState();
+        check(
+          "commit_go_with_it refuses a winner that is not the only finalist",
+          error?.code === CHECK_VIOLATION,
+          error ?? "no error",
+        );
+        check(
+          "and the session is still deciding with no winner (the claim rolled back)",
+          state.row?.status === "deciding" && state.result?.winner_place_id === null,
+          state,
+        );
+
+        const { data: stale } = await admin.rpc("commit_go_with_it", {
+          p_session_id: scratch_id,
+          p_batch: 2,
+          p_winner: ADD_A,
+        });
+        const { data: won, error: wonError } = await admin.rpc("commit_go_with_it", {
+          p_session_id: scratch_id,
+          p_batch: 1,
+          p_winner: ADD_A,
+        });
+        const ended = await scratchState();
+        check("a stale commit_go_with_it loses", stale === false, stale);
+        check(
+          "commit_go_with_it ends the session with its winner",
+          !wonError && won === true && ended.row?.status === "done" && ended.result?.winner_place_id === ADD_A,
+          wonError ?? ended,
+        );
+      }
+
+      // Finish ranking: a caller that lost the claim does not overwrite the result.
+      {
+        const { data, error } = await admin.rpc("commit_ranking", {
+          p_session_id: scratch_id,
+          p_finalists: [PLACE_2, ADD_A],
+          p_scores: { [PLACE_2]: 9 },
+          p_winner: PLACE_2,
+          p_runner_up: ADD_A,
+        });
+        const state = await scratchState();
+        check(
+          "commit_ranking outside ranking loses and leaves the result alone",
+          !error && data === false && state.result?.winner_place_id === ADD_A && state.result.finalists.length === 1,
+          error ?? state.result,
+        );
+      }
+    }
+
     // --- an ended session ----------------------------------------------------
     console.log("\nended session");
     {
@@ -880,8 +1244,9 @@ async function main() {
     }
   } finally {
     console.log("\ncleanup");
-    if (sessionId) {
-      const { error } = await admin.from("sessions").delete().eq("id", sessionId);
+    for (const id of [sessionId, scratchId]) {
+      if (!id) continue;
+      const { error } = await admin.from("sessions").delete().eq("id", id);
       console.log(error ? `  failed to delete session: ${error.message}` : "  session deleted");
     }
     for (const user of [a, b, c]) {
