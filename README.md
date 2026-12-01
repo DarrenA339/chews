@@ -74,7 +74,7 @@ cp .env.example .env.local      # fill in the values below
 npm run dev
 ```
 
-Before the first run, apply the SQL files in `supabase/migrations` to your Supabase project in filename order (for example in the SQL editor). The second one, `20261106070815_restrict_rls_auto_enable_execute.sql`, only revokes access to `public.rls_auto_enable()`, a function from Supabase's auto-enable-RLS recipe; skip it if your project doesn't have that function.
+Before the first run, run the files in `supabase/migrations` in order in the Supabase SQL editor.
 
 | Variable | Where it comes from | Browser? |
 | --- | --- | --- |
