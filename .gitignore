@@ -49,3 +49,6 @@ next-env.d.ts
 
 # local MCP config (names the Supabase project)
 .mcp.json
+
+# design mockups (kept locally, not published)
+/docs/design/

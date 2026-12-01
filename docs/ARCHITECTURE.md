@@ -78,7 +78,7 @@ The trust boundary is the edge of the "Browser" box. The browser holds only `NEX
 | `components/filters/` | The one filters editor | `filters-form.tsx` | Create, explore Filters sheet |
 | `supabase/migrations/` | Schema, RLS, grants, triggers, RPC; 7 migrations | see [Data model](#4-data-model) | `lib/database.types.ts`, `scripts/rls-check.mts` |
 | `scripts/` | `rls-check.mts`: three anonymous users against the dev project prove the RLS and grant rules | `rls-check.mts` | `npm run rls:check` |
-| `docs/` | Spec, brand notes, design references | `SPEC.md`, `brand/README.md`, `design/*.png` | Humans |
+| `docs/` | Spec, brand notes, this guide | `SPEC.md`, `brand/README.md`, `ARCHITECTURE.md` | Humans |
 
 How they fit: a request to `/s/CODE` hits `session-gate.tsx`, which reads through RLS and renders one client view. That view keeps itself fresh with `use-session-live.ts` (Realtime plus RLS refetches) and changes state by calling `/api/sessions/...` through `session-api.ts`. Each route checks auth and the host, then hands real stores from `lib/supabase/*-store.ts` and a Google client from `lib/places/google.ts` to a pure rule module (`lib/deal.ts`, `lib/finish-batch.ts`, `lib/adds.ts`, ...). The rule modules depend only on small interfaces (`DealStore`, `FinishStore`, `RankStore`, `AddStore`, `GalleryStore`, `PlacesPort`), so their tests run against in-memory fakes. `lib/voting.ts` sits at the bottom, imported only by the finish modules and the ballot route.
 

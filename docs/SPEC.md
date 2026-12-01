@@ -52,7 +52,7 @@ Mobile is the primary design. At 1024px and wider, screens adapt instead of stre
 - **Lobby**: two columns, max 1040px. Left: the add bar and the added-spots list. Right: members (with who is ready), voting method, batch size and mix, and Start (or the guest's "I'm done adding").
 - **Swipe**: two columns, max 1040px. Left: the map, sticky and full height. Right: the card and vote buttons. Keyboard: Left arrow for No, Right arrow for Yes, V for Veto, Enter for Details, ignored while typing in a field.
 - **Explore**: the map fills the window, with results in a 400px left panel instead of a bottom sheet.
-- **Sheets**: bottom sheets become centered dialogs at 1024px and wider, max 960px for details (as in docs/design/08-details-desktop.png) and 520px for filters, the voting method, and the invite.
+- **Sheets**: bottom sheets become centered dialogs at 1024px and wider, max 960px for details and 520px for filters, the voting method, and the invite.
 - **Toasts**: one layer for the whole app (`components/ui/toast.tsx`), rendered into the document body above sheets and sticky footers. It sits 16px above the tallest pinned bottom bar (a sticky footer, the swipe screen's vote buttons, the explore results panel, each reporting its height through `components/layout/bottom-bar.tsx`) or, with none, above the safe area, so no screen covers it. "ok" toasts are the ink pill with a check for 2.2 s; "error" toasts the white card with Try again for 6 s.
 - Check every screen at 390×844 and 1280×800.
 
@@ -314,7 +314,7 @@ Set daily request quotas on the Places SKUs in Google Cloud, so a bug that loops
 
 ## Build plan
 
-Eleven phases, each about one Claude Code session that ends with something you can click through on your phone. Every phase follows the same loop of clear context, plan mode, review the plan, implement, verify, and commit. Screens match the images in `docs/design/`.
+Eleven phases, each about one Claude Code session that ends with something you can click through on your phone. Every phase follows the same loop of clear context, plan mode, review the plan, implement, verify, and commit. Screens match the design mockups, which are kept outside the repo.
 
 1. **Accounts and keys (done).** Google Cloud project with Places API (New) and Maps JavaScript API, two restricted keys, a Map ID, and a budget alert. Supabase dev project with anonymous sign-ins on.
 2. **Scaffold and deploy (done).** Next.js app, CLAUDE.md with project rules, repo on GitHub, and Vercel deploys on every push.
@@ -345,7 +345,7 @@ The biggest risks are a stalled group and surprise Google bills, and both have f
 
 ### Open decisions
 
-- [x] App name: Chews. Brand sheet in docs/design/source/brand.dc.html, assets in docs/brand/README.md
+- [x] App name: Chews. Assets in docs/brand/README.md
 - [x] Max distance: a slider from 0.25 to 10 miles snapping to 0.25, 0.5, 1, 2, 3, 5, and 10 (the Create design's chips were 0.5, 1, 2, and 5)
 - [ ] Deck center at the host's location or the group's midpoint
 - [ ] Finalist count of 3 or 5
