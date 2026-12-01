@@ -61,5 +61,17 @@ export function adminDealStore(admin = supabaseAdmin()): DealStore {
       if (error) throw error;
       return data;
     },
+
+    async saveFilters(sessionId, expect, filters) {
+      const { data, error } = await admin
+        .from("sessions")
+        .update({ filters, search_body: null, page_token: null })
+        .eq("id", sessionId)
+        .eq("status", expect.status)
+        .eq("batch", expect.batch)
+        .select("id");
+      if (error) throw error;
+      return data.length > 0;
+    },
   };
 }

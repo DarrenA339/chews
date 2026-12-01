@@ -104,14 +104,14 @@ These run on Vercel with the secret keys. Swipes write straight to Supabase, gua
 | `POST /api/sessions/[id]/photos` | Members only, any status. The details sheet's gallery for one place (`lib/gallery.ts`): returns the photos kept in `place_photos`, or on the first open resolves up to three more photos for a card (four for an explore result, lobby only) and keeps them for the session |
 | `DELETE /api/sessions/[id]/add/[placeId]` | Lobby only. Removes one of the caller's own adds |
 | `POST /api/sessions/[id]/start` | Host only, lobby only. Builds batch 1: `batch_size` cards split between the group's adds and suggestions by `deck_mix`, with one Text Search call when suggestions are needed; resolves a photo for each card dealt, keeps the unused results as undealt rows, records each adder's yes, marks members with nothing to swipe as done, moves status to swiping. The status change and all of those writes are one commit (see "Transition commits") |
-| `POST /api/sessions/[id]/done-swiping` | Marks a member done with the batch (a conditional flip, so a repeat changes nothing). Once the whole group is, the tally runs over every dealt card so far (`lib/finish-batch.ts`): the transition is claimed with `update sessions set status = 'deciding' where status = 'swiping' and batch = N`, so it runs once; then a single unanimous yes writes the result and ends the session, several go straight to ranking, finalists wait for the host in deciding, and none deals the next batch (or leaves deciding empty when the area is out of places). With a batch size under 5, one or two finalists also deal the next batch (see "Small batches") |
+| `POST /api/sessions/[id]/done-swiping` | Marks a member done with the batch (a conditional flip, so a repeat changes nothing). Once the whole group is, the tally runs over every dealt card so far (`lib/finish-batch.ts`), writing nothing, and then makes one commit behind `where status = 'swiping' and batch = N`, so only one caller lands: a single unanimous yes writes the result and ends the session, several go straight to ranking, finalists wait for the host in deciding, and none deals the next batch straight from swiping (or goes to deciding with no finalists when the area is out of places). If the tally, the Google call or the commit fails, the session is still swiping on batch N and a repeat of the call runs it again. With a batch size under 5, one or two finalists also deal the next batch (see "Small batches") |
 | `POST /api/sessions/[id]/deal` | Host only, from deciding. Deals the next batch in the session's mix: suggestions come from the undealt results of earlier searches first, then the next page, then smaller circles past 60, filtering by distance. Resets everyone's done flag for the new batch and drops the finalists, in the same commit as the cards |
 | `POST /api/sessions/[id]/final-round` | Host only, from deciding. The stored finalists go to ranking |
 | `POST /api/sessions/[id]/go-with-it` | Host only, from deciding with one finalist. It becomes the winner and the session is done, in one commit, so a session never ends without its winner |
-| `POST /api/sessions/[id]/widen` | Host only, from deciding with no finalists. Widens the max distance one step, restarts the suggestions search at the new radius, and deals |
+| `POST /api/sessions/[id]/widen` | Host only, from deciding with no finalists. Widens the max distance one step, restarts the suggestions search at the new radius, and deals. The wider filters are saved in the same commit as the batch, so a deal that fails leaves them unchanged; when the wider search finds nothing to deal they are saved on their own, so the next widen goes one step further |
 | `POST /api/sessions/[id]/ballot` | Saves the member's final-round ballot after checking it matches the session's method (one valid pick, a full ordering, or whole-number votes costing at most 9 credits), marks them done, and once everyone has voted ends the round (`lib/finish-ranking.ts`): scores with `score`, orders with `pickWinner` (yeses, rating, the session-seeded coin flip), writes the result with the final order and moves to done in one commit behind `where status = 'ranking'`, so scores are never readable while the round is open |
 | `POST /api/sessions/[id]/end-ranking` | Host only, while ranking. "Decide without": ends the round with the ballots in so far; missing ballots are left out. If it races the last ballot, one of them ends the round and the other writes nothing |
-| `POST /api/sessions/[id]/end-swiping` | Host only. Marks everyone done (their unswiped cards count as no at the tally) and runs the same finalist step |
+| `POST /api/sessions/[id]/end-swiping` | Host only. Runs the same finalist step with the swipes in so far (unswiped cards count as no at the tally) and marks everyone done in the same commit as the result, so a tally that fails leaves the batch open to end again |
 
 ## Session lifecycle
 
@@ -131,7 +131,7 @@ stateDiagram-v2
     Result --> [*]
 ```
 
-Everyone adds spots in the lobby, and adding closes when the host taps Start. The server tallies after every batch, once everyone finishes it or the host ends swiping. A unanimous yes goes straight to the result. Otherwise the host either sends the finalists to ranking or deals another batch, and a batch with no finalists deals the next one automatically.
+Everyone adds spots in the lobby, and adding closes when the host taps Start. The server tallies after every batch, once everyone finishes it or the host ends swiping. A unanimous yes goes straight to the result. Otherwise the host either sends the finalists to ranking or deals another batch, and a batch with no finalists deals the next one automatically. "Tally" in the diagram is work, not a stored status: the session stays in swiping while the server tallies and moves once, to whichever state the tally picked.
 
 ### Transition commits
 
@@ -163,7 +163,8 @@ Swipes are approval ballots with a veto, and the host's chosen method (plurality
 | One member | Skip the final round if they said yes to exactly one place. Otherwise they vote on their yeses in the session's method. |
 | Zero finalists | Deal the next batch automatically. If the area runs out of places, offer to widen the max distance. |
 | Someone stalls | Host ends swiping. Their missing swipes count as no, and a missing ballot is left out of the final round. |
-| Two members finish at once | The status change uses a conditional update (`where status = 'swiping'`), so it runs exactly once. |
+| Two members finish at once | Both may tally, but the commit is conditional (`where status = 'swiping' and batch = N`), so one lands and the other writes nothing. |
+| A write or a Google call fails mid-transition | Nothing is written before the transition's single commit, and the commit is one transaction, so the session stays where it was and the same request can be retried. |
 | Member joins after start | They can watch but don't vote this round. |
 | More adds than a batch's share | Adds are dealt round-robin by member, each batch taking its mix's share; the rest wait for later batches. |
 | Adds or suggestions run out | The other pool fills the batch. With "Only our adds" the deck ends when the adds do. |

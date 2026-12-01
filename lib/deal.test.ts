@@ -57,6 +57,8 @@ type Memory = {
   commits: number;
   /** Make the next N commits throw partway, the way a failed statement aborts the SQL function. */
   failCommits: number;
+  /** Filter saves outside a deal (a wider search that found nothing). */
+  filterSaves: number;
 };
 
 type Seed = {
@@ -93,6 +95,7 @@ function memory(overrides: Seed = {}) {
     claims: [],
     commits: 0,
     failCommits: 0,
+    filterSaves: 0,
   };
   // Every add has its member-source row from the lobby.
   for (const a of db.adds) {
@@ -169,6 +172,12 @@ function memory(overrides: Seed = {}) {
         done: db.members.filter((id) => commit.idle.includes(id)),
         commits: db.commits + 1,
       });
+      return true;
+    },
+    async saveFilters(_id, expect, filters) {
+      if (db.session.status !== expect.status || db.session.batch !== expect.batch) return false;
+      db.session = { ...db.session, filters, search_body: null, page_token: null };
+      db.filterSaves += 1;
       return true;
     },
   };
@@ -555,5 +564,98 @@ describe("dealBatch: later batches", () => {
   it("refuses to deal a later batch unless the session is deciding", async () => {
     const { db, store } = memory({ session: { status: "swiping", batch: 1 } });
     expect(await dealBatch({ store, places: google() }, input(db, "deciding"))).toEqual({ ok: false, code: "not_swiping" });
+  });
+
+  it("deals the automatic next batch straight from swiping", async () => {
+    const { db, store } = memory({
+      session: { status: "swiping", batch: 1, deck_mix: "adds_only" },
+      adds: [add(A, "a1", 1), add(B, "b1", 2)],
+      done: [A, B],
+    });
+
+    const result = await dealBatch({ store, places: google() }, input(db, "swiping"));
+
+    expect(result).toMatchObject({ ok: true, batch: 2, adds: ["a1", "b1"] });
+    expect(db.claims).toEqual([{ status: "swiping", batch: 1 }]);
+    expect(db.session).toMatchObject({ status: "swiping", batch: 2 });
+    expect(db.done).toEqual([]);
+  });
+
+  it("refuses the automatic next batch once the session has left swiping", async () => {
+    const { db, store } = memory({ session: { status: "deciding", batch: 1 } });
+    expect(await dealBatch({ store, places: google() }, input(db, "swiping"))).toEqual({ ok: false, code: "not_swiping" });
+    expect(db.claims).toHaveLength(0);
+  });
+});
+
+describe("dealBatch: widen", () => {
+  const wider = { ...DEFAULT_FILTERS, distanceMi: 5 };
+  const exhausted = (): Seed => ({
+    session: {
+      status: "deciding",
+      batch: 2,
+      search_body: { body: { textQuery: "restaurants" }, nearbyNext: 7 },
+      page_token: null,
+    },
+    hasResult: true,
+  });
+  /** What the widen route passes: the wider filters, the search started over, nothing saved yet. */
+  const widen = (db: Memory) => ({
+    session: { ...db.session, filters: wider, search_body: null, page_token: null },
+    hostLocation: null,
+    from: "deciding" as const,
+    saveFilters: true,
+  });
+
+  it("saves the wider filters in the same commit as the batch", async () => {
+    const { db, store } = memory(exhausted());
+    const g = google([{ places: places("w", 20, 4), nextPageToken: "wide2" }]);
+
+    const result = await dealBatch({ store, places: g }, widen(db));
+
+    expect(result).toMatchObject({ ok: true, batch: 3 });
+    expect(db.session).toMatchObject({ status: "swiping", batch: 3, filters: wider, page_token: "wide2" });
+    expect(db.commits).toBe(1);
+    expect(db.filterSaves).toBe(0);
+  });
+
+  it("leaves the filters and the search as they were when the deal fails", async () => {
+    const seeded = exhausted();
+    const { db, store } = memory(seeded);
+    const g = google([{ places: places("w", 20, 4) }, { places: places("w", 20, 4) }]);
+    const before = written(db);
+    db.failCommits = 1;
+
+    await expect(dealBatch({ store, places: g }, widen(db))).rejects.toThrow("commit_deal failed partway");
+
+    expect(written(db)).toEqual(before);
+    expect(db.session).toMatchObject({ status: "deciding", batch: 2, filters: DEFAULT_FILTERS });
+    expect(db.session.search_body).toMatchObject({ nearbyNext: 7 });
+
+    // A Google failure is the same: nothing was widened.
+    g.searchText.mockRejectedValueOnce(new Error("Places timed out"));
+    await expect(dealBatch({ store, places: g }, widen(db))).rejects.toThrow("Places timed out");
+    expect(written(db)).toEqual(before);
+  });
+
+  it("saves only the wider filters when the wider search finds nothing, so the next widen goes further", async () => {
+    const { db, store } = memory(exhausted());
+    const g = google();
+
+    expect(await dealBatch({ store, places: g }, widen(db))).toEqual({ ok: false, code: "nothing_to_deal" });
+
+    expect(db.session).toMatchObject({ status: "deciding", batch: 2, filters: wider, search_body: null, page_token: null });
+    expect(db.filterSaves).toBe(1);
+    expect(db.commits).toBe(0);
+    // Still the "Nothing matches" state: the finalists row is untouched.
+    expect(db.hasResult).toBe(true);
+  });
+
+  it("doesn't save filters on an ordinary deal that finds nothing", async () => {
+    const { db, store } = memory(exhausted());
+
+    expect(await dealBatch({ store, places: google() }, input(db, "deciding"))).toEqual({ ok: false, code: "nothing_to_deal" });
+    expect(db.filterSaves).toBe(0);
+    expect(db.session.filters).toEqual(DEFAULT_FILTERS);
   });
 });

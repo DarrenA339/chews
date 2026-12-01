@@ -7,9 +7,12 @@ import { visitorUser } from "@/lib/supabase/visitor";
 
 /**
  * POST /api/sessions/[id]/end-swiping: the host ends the batch for everyone
- * while someone stalls. Every member is marked done and the batch is tallied
+ * while someone stalls. The batch is tallied as it stands
  * (lib/finish-batch.ts); the cards they never swiped count as no because
  * the tally treats missing swipes as no, so nothing is written for them.
+ * Everyone is marked done in the same commit as the result, never before
+ * it, so a tally that fails leaves the batch open and the host can end it
+ * again.
  */
 export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[id]/end-swiping">) {
   const { id } = await ctx.params;
@@ -23,19 +26,9 @@ export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[
   if (session.host_id !== user.id) return bad("Only the host can end picking.", 403);
   if (session.status !== "swiping") return bad("Picking isn’t running.", 409);
 
-  const { error } = await admin
-    .from("members")
-    .update({ done_swiping: true })
-    .eq("session_id", id)
-    .eq("done_swiping", false);
-  if (error) {
-    console.error("end-swiping failed", error);
-    return bad("Couldn’t end picking. Try again.", 500);
-  }
-
   const calls = new CallLog();
   try {
-    const finished = await finishWithGoogle(admin, calls, session);
+    const finished = await finishWithGoogle(admin, calls, session, { endForAll: true });
     return NextResponse.json({
       batch: session.batch,
       everyoneDone: true,

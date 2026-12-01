@@ -169,6 +169,12 @@ export function SwipeScreen({
     return () => window.removeEventListener("keydown", handler);
   }, []);
 
+  // The next batch can be dealt while this screen stays up (the tally deals
+  // straight from swiping), and the session row, the cards and the members
+  // are refetched separately. Until the batch's cards are here an empty deck
+  // means "not loaded yet", not "finished": a dealt batch always has a card.
+  const batchLoaded = live.restaurants.some((card) => card.batch === session.batch);
+
   // Finishing the deck tells the server once per batch; the members row then shows it to everyone.
   const markDone = useEffectEvent(() => {
     if (me?.done_swiping) return;
@@ -177,8 +183,8 @@ export function SwipeScreen({
       .catch((error) => console.warn("done-swiping failed", error));
   });
   useEffect(() => {
-    if (done) markDone();
-  }, [done, session.batch]);
+    if (done && batchLoaded) markDone();
+  }, [done, batchLoaded, session.batch]);
 
   if (done) {
     return (

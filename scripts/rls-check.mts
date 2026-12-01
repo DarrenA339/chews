@@ -1044,18 +1044,57 @@ async function main() {
         );
       }
 
+      // Finish the batch: the status, the result row and the done flags together.
+      {
+        const result = (batch: number) => ({
+          p_session_id: scratch_id,
+          p_batch: batch,
+          p_status: "deciding" as const,
+          p_finalists: [ADD_A],
+          p_winner: NONE,
+          p_runner_up: NONE,
+          p_end_for_all: true,
+        });
+        const { data: stale, error: staleError } = await admin.rpc("commit_batch_result", result(0));
+        const before = await scratchState();
+        check(
+          "a stale commit_batch_result reports it lost and writes no result",
+          !staleError && stale === false && before.row?.status === "swiping" && before.result === null,
+          staleError ?? before,
+        );
+
+        const { data: won, error: wonError } = await admin.rpc("commit_batch_result", result(1));
+        const after = await scratchState();
+        check(
+          "commit_batch_result moves the batch to deciding with its finalists",
+          !wonError &&
+            won === true &&
+            after.row?.status === "deciding" &&
+            after.result?.finalists.join() === ADD_A &&
+            after.result.winner_place_id === null,
+          wonError ?? after,
+        );
+        const { data: flags } = await admin
+          .from("members")
+          .select("done_swiping")
+          .eq("session_id", scratch_id);
+        check(
+          "and marks everyone done when the host ended picking",
+          flags?.length === 2 && flags.every((m) => m.done_swiping),
+          flags,
+        );
+
+        const { data: again } = await admin.rpc("commit_batch_result", { ...result(1), p_finalists: [PLACE_2] });
+        const kept = await scratchState();
+        check(
+          "a second finish for the same batch loses and leaves the finalists alone",
+          again === false && kept.result?.finalists.join() === ADD_A,
+          kept.result,
+        );
+      }
+
       // Go with it: the winner and done together, or neither.
       {
-        const { error: decidingError } = await admin
-          .from("sessions")
-          .update({ status: "deciding" })
-          .eq("id", scratch_id);
-        if (decidingError) fatal("move scratch session to deciding", decidingError);
-        const { error: resultError } = await admin
-          .from("results")
-          .insert({ session_id: scratch_id, finalists: [ADD_A] });
-        if (resultError) fatal("create scratch result", resultError);
-
         const { error } = await admin.rpc("commit_go_with_it", {
           p_session_id: scratch_id,
           p_batch: 1,

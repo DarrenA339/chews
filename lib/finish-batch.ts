@@ -12,18 +12,27 @@ export type ResultRow = {
   runner_up_place_id: string | null;
 };
 
+/** What a finished batch commits: where the session goes and the result row that goes with it. */
+export type BatchCommit = {
+  status: Extract<SessionStatus, "deciding" | "ranking" | "done">;
+  result: ResultRow;
+  /** The host ended picking: everyone is marked done with the batch. */
+  endForAll: boolean;
+};
+
 /** The database side of finishing a batch, small enough to fake in memory (lib/supabase/finish-store.ts is real). */
 export type FinishStore = {
   listMemberIds(sessionId: string): Promise<string[]>;
   /** Every dealt place so far, in dealt order. */
   listDealtPlaceIds(sessionId: string): Promise<string[]>;
   listSwipes(sessionId: string): Promise<Swipe[]>;
-  /** swiping → deciding, only while the session is still on this batch; false when someone else got there first. */
-  claimFinish(sessionId: string, batch: number): Promise<boolean>;
-  /** deciding → ranking or done. */
-  setStatus(sessionId: string, status: SessionStatus): Promise<void>;
-  saveResult(row: ResultRow): Promise<void>;
-  clearResult(sessionId: string): Promise<void>;
+  /**
+   * swiping → deciding, ranking or done with the result row, in one
+   * transaction (the commit_batch_result SQL function), only while the
+   * session is still swiping on this batch. False when someone else got
+   * there first; a throw means nothing was written.
+   */
+  commitResult(sessionId: string, batch: number, commit: BatchCommit): Promise<boolean>;
   /**
    * deciding → done with the single finalist as the winner, in one
    * transaction (the commit_go_with_it SQL function). False when the session
@@ -34,8 +43,13 @@ export type FinishStore = {
 
 export type FinishDeps = {
   store: FinishStore;
-  /** Deals the next batch from deciding (lib/deal.ts dealBatch, or a fake). */
+  /** Deals the next batch straight from swiping (lib/deal.ts dealBatch, or a fake). */
   deal: (session: DealSession) => Promise<DealResult>;
+};
+
+export type FinishOptions = {
+  /** The host's "End picking for everyone": members who hadn't finished are marked done with the result. */
+  endForAll?: boolean;
 };
 
 export type FinishResult =
@@ -48,16 +62,23 @@ export const SMALL_BATCH_MIN_FINALISTS = 3;
 
 /**
  * Everyone finished a batch (docs/SPEC.md "Voting design" and "Session
- * lifecycle"). Claims swiping → deciding with a conditional update, so the
- * last member to finish and the host ending picking can't both run it, then
- * tallies every dealt card so far and acts on the next step:
+ * lifecycle"). Tallies every dealt card so far first, writing nothing, then
+ * makes exactly one commit for the next step:
  *
  *   - winner: one unanimous yes; the result is written and the session is done;
  *   - final-round: several unanimous yeses; they are the finalists, and ranking starts;
- *   - host-choice / confirm-one: the finalists are stored and the host decides;
- *   - deal-more: nothing qualified; the next batch is dealt and swiping resumes.
- *     If the area is out of places the session stays in deciding with no
- *     finalists, which the screen shows as the "Nothing matches" edge state.
+ *   - host-choice / confirm-one: the finalists are stored and the host decides in deciding;
+ *   - deal-more: nothing qualified; the next batch is dealt straight from
+ *     swiping (the session never passes through deciding). If the area is
+ *     out of places the session goes to deciding with no finalists, which
+ *     the screen shows as the "Nothing matches" edge state.
+ *
+ * Either commit (the result, or the deal) is conditional on the session
+ * still swiping on this batch, so the last member to finish and the host
+ * ending picking can't both land: the loser gets a conflict and has written
+ * nothing. And because nothing is written before that commit, a failed
+ * Google call, a failed write or a crash leaves the session swiping on the
+ * same batch, where the retry starts clean.
  *
  * Small batches (docs/SPEC.md "Small batches"): with fewer than 5 cards a
  * batch, one or two finalists is too thin a choice to put to the host, so
@@ -67,10 +88,13 @@ export const SMALL_BATCH_MIN_FINALISTS = 3;
  * not in lib/voting.ts.
  */
 
-export async function finishBatch(deps: FinishDeps, session: DealSession): Promise<FinishResult> {
+export async function finishBatch(
+  deps: FinishDeps,
+  session: DealSession,
+  options: FinishOptions = {},
+): Promise<FinishResult> {
   const { store, deal } = deps;
   if (session.status !== "swiping") return { ok: false, code: "not_swiping" };
-  if (!(await store.claimFinish(session.id, session.batch))) return { ok: false, code: "conflict" };
 
   const [memberIds, placeIds, swipes] = await Promise.all([
     store.listMemberIds(session.id),
@@ -83,47 +107,56 @@ export async function finishBatch(deps: FinishDeps, session: DealSession): Promi
   const thin =
     step.kind === "confirm-one" ||
     (step.kind === "host-choice" && step.finalists.length < SMALL_BATCH_MIN_FINALISTS);
-  if (session.batch_size < SMALL_BATCH && thin) {
-    await store.clearResult(session.id);
-    const dealt = await deal({ ...session, status: "deciding" });
+  if (step.kind === "deal-more" || (session.batch_size < SMALL_BATCH && thin)) {
+    const dealt = await deal(session);
     if (dealt.ok) return { ok: true, step: "deal-more", finalists: [], status: "swiping", exhausted: false };
-    // Nothing left to deal: the host decides with the finalists there are.
+    // Someone else finished this batch first. Only "nothing to deal" falls
+    // through: out of places, so the host decides with what there is.
+    if (dealt.code !== "nothing_to_deal") return { ok: false, code: "conflict" };
   }
-  const result = (finalists: string[], winner: string | null = null, runnerUp: string | null = null): ResultRow => ({
-    session_id: session.id,
-    finalists,
-    scores: {},
-    winner_place_id: winner,
-    runner_up_place_id: runnerUp,
-  });
 
+  let status: BatchCommit["status"];
+  let finalists: string[];
+  let winner: string | null = null;
+  let runnerUp: string | null = null;
   switch (step.kind) {
-    case "winner": {
+    case "winner":
+      status = "done";
+      finalists = [step.placeId];
+      winner = step.placeId;
       // The runner-up is the best of the rest by yeses, if anything else qualified.
-      const runnerUp = t.finalists.find((p) => p !== step.placeId) ?? null;
-      await store.saveResult(result([step.placeId], step.placeId, runnerUp));
-      await store.setStatus(session.id, "done");
-      return { ok: true, step: step.kind, finalists: [step.placeId], status: "done", exhausted: false };
-    }
+      runnerUp = t.finalists.find((p) => p !== step.placeId) ?? null;
+      break;
     case "final-round":
-      await store.saveResult(result(step.finalists));
-      await store.setStatus(session.id, "ranking");
-      return { ok: true, step: step.kind, finalists: step.finalists, status: "ranking", exhausted: false };
+      status = "ranking";
+      finalists = step.finalists;
+      break;
     case "host-choice":
-      await store.saveResult(result(step.finalists));
-      return { ok: true, step: step.kind, finalists: step.finalists, status: "deciding", exhausted: false };
+      status = "deciding";
+      finalists = step.finalists;
+      break;
     case "confirm-one":
-      await store.saveResult(result([step.placeId]));
-      return { ok: true, step: step.kind, finalists: [step.placeId], status: "deciding", exhausted: false };
-    case "deal-more": {
-      await store.clearResult(session.id);
-      const dealt = await deal({ ...session, status: "deciding" });
-      if (dealt.ok) {
-        return { ok: true, step: step.kind, finalists: [], status: "swiping", exhausted: false };
-      }
-      // Out of places: stay in deciding with nothing to choose from.
-      await store.saveResult(result([]));
-      return { ok: true, step: step.kind, finalists: [], status: "deciding", exhausted: true };
-    }
+      status = "deciding";
+      finalists = [step.placeId];
+      break;
+    case "deal-more":
+      // Out of places: deciding with nothing to choose from.
+      status = "deciding";
+      finalists = [];
+      break;
   }
+
+  const won = await store.commitResult(session.id, session.batch, {
+    status,
+    result: {
+      session_id: session.id,
+      finalists,
+      scores: {},
+      winner_place_id: winner,
+      runner_up_place_id: runnerUp,
+    },
+    endForAll: options.endForAll ?? false,
+  });
+  if (!won) return { ok: false, code: "conflict" };
+  return { ok: true, step: step.kind, finalists, status, exhausted: step.kind === "deal-more" };
 }

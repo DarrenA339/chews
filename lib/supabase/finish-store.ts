@@ -1,6 +1,7 @@
 import "server-only";
 import type { FinishStore } from "@/lib/finish-batch";
 import { supabaseAdmin } from "./admin";
+import { nullable } from "./rpc";
 
 /** The FinishStore over the secret-key client. */
 export function adminFinishStore(admin = supabaseAdmin()): FinishStore {
@@ -33,31 +34,18 @@ export function adminFinishStore(admin = supabaseAdmin()): FinishStore {
       return data.map((row) => ({ userId: row.user_id, placeId: row.place_id, value: row.value }));
     },
 
-    async claimFinish(sessionId, batch) {
-      const { data, error } = await admin
-        .from("sessions")
-        .update({ status: "deciding" })
-        .eq("id", sessionId)
-        .eq("status", "swiping")
-        .eq("batch", batch)
-        .select("id");
+    async commitResult(sessionId, batch, commit) {
+      const { data, error } = await admin.rpc("commit_batch_result", {
+        p_session_id: sessionId,
+        p_batch: batch,
+        p_status: commit.status,
+        p_finalists: commit.result.finalists,
+        p_winner: nullable(commit.result.winner_place_id),
+        p_runner_up: nullable(commit.result.runner_up_place_id),
+        p_end_for_all: commit.endForAll,
+      });
       if (error) throw error;
-      return data.length > 0;
-    },
-
-    async setStatus(sessionId, status) {
-      const { error } = await admin.from("sessions").update({ status }).eq("id", sessionId).eq("status", "deciding");
-      if (error) throw error;
-    },
-
-    async saveResult(row) {
-      const { error } = await admin.from("results").upsert(row, { onConflict: "session_id" });
-      if (error) throw error;
-    },
-
-    async clearResult(sessionId) {
-      const { error } = await admin.from("results").delete().eq("session_id", sessionId);
-      if (error) throw error;
+      return data;
     },
 
     async goWithIt(sessionId, batch, winner) {
@@ -77,7 +65,7 @@ export function adminFinishStore(admin = supabaseAdmin()): FinishStore {
 // ---------------------------------------------------------------------------
 
 import { dealBatch, type DealSession } from "@/lib/deal";
-import { finishBatch, type FinishResult } from "@/lib/finish-batch";
+import { finishBatch, type FinishOptions, type FinishResult } from "@/lib/finish-batch";
 import type { CallLog } from "@/lib/places/calls";
 import { googlePlaces } from "@/lib/places/google";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -85,19 +73,24 @@ import type { Database } from "@/lib/database.types";
 import { adminDealStore } from "./deal-store";
 import { viewerLocation } from "./visitor";
 
-/** Finishes a batch for real: the admin stores, and Google (counted in `calls`) if a batch has to be dealt. */
+/**
+ * Finishes a batch for real: the admin stores, and Google (counted in
+ * `calls`) if the next batch has to be dealt, straight from swiping.
+ */
 export async function finishWithGoogle(
   admin: SupabaseClient<Database>,
   calls: CallLog,
   session: DealSession & { host_id: string },
+  options: FinishOptions = {},
 ): Promise<FinishResult> {
   const hostLocation = await viewerLocation(admin, session.id, session.host_id);
   return finishBatch(
     {
       store: adminFinishStore(admin),
       deal: (next) =>
-        dealBatch({ store: adminDealStore(admin), places: googlePlaces(calls) }, { session: next, hostLocation, from: "deciding" }),
+        dealBatch({ store: adminDealStore(admin), places: googlePlaces(calls) }, { session: next, hostLocation, from: "swiping" }),
     },
     session,
+    options,
   );
 }

@@ -76,6 +76,12 @@ export type DealStore = {
    * a throw means nothing was written.
    */
   commitDeal(sessionId: string, expect: { status: DealFrom; batch: number }, commit: DealCommit): Promise<boolean>;
+  /**
+   * Saves new filters and restarts the search (no stored body or page
+   * token), only while the session is still where we read it. For a wider
+   * search that found nothing to deal: one conditional update, no batch.
+   */
+  saveFilters(sessionId: string, expect: { status: DealFrom; batch: number }, filters: Json): Promise<boolean>;
 };
 
 /** What dealing needs from Google (lib/places/google.ts, or vi.fn() in tests). */
@@ -93,6 +99,13 @@ export type DealInput = {
   hostLocation: LatLng | null;
   /** The status this deal leaves: lobby for Start (batch 1), deciding or swiping for a later batch. */
   from: DealFrom;
+  /**
+   * Widen: `session.filters` are new and not saved yet. They are saved in the
+   * same commit as the batch, so a deal that fails leaves the old filters. If
+   * the wider search finds nothing to deal they are saved on their own, so
+   * the next widen moves one step further instead of repeating this one.
+   */
+  saveFilters?: boolean;
 };
 
 export type DealResult =
@@ -160,7 +173,7 @@ function isRecord(value: Json): value is { [key: string]: Json | undefined } {
  */
 export async function dealBatch(deps: DealDeps, input: DealInput): Promise<DealResult> {
   const { store, places } = deps;
-  const { session, hostLocation, from } = input;
+  const { session, hostLocation, from, saveFilters = false } = input;
   if (session.status !== from) return { ok: false, code: from === "lobby" ? "not_lobby" : "not_swiping" };
   const batch = session.batch + 1;
   const size = session.batch_size;
@@ -233,7 +246,10 @@ export async function dealBatch(deps: DealDeps, input: DealInput): Promise<DealR
   const batchAdds = queue.slice(0, split.adds);
   const picked = candidates.slice(0, split.suggestions);
   const spare = candidates.slice(split.suggestions).filter((c) => !c.pooled);
-  if (batchAdds.length + picked.length === 0) return { ok: false, code: "nothing_to_deal" };
+  if (batchAdds.length + picked.length === 0) {
+    if (saveFilters) await store.saveFilters(session.id, { status: from, batch: session.batch }, session.filters);
+    return { ok: false, code: "nothing_to_deal" };
+  }
 
   // One photo per card dealt; a failed photo is a blank tile, never a lost card.
   // The pool keeps only the photo's name, so a card nobody sees costs nothing.
@@ -283,7 +299,7 @@ export async function dealBatch(deps: DealDeps, input: DealInput): Promise<DealR
     {
       searchBody: writeSearchBody(state),
       pageToken: state.pageToken,
-      filters: null,
+      filters: saveFilters ? session.filters : null,
       fresh,
       pool,
       adds: batchAdds,

@@ -9,9 +9,11 @@ import { visitorUser } from "@/lib/supabase/visitor";
  * POST /api/sessions/[id]/done-swiping: the member finished the current
  * batch. The flip is conditional (`done_swiping = false`), so a second tap
  * or a second tab changes nothing. When the whole group is done, the tally
- * runs (lib/finish-batch.ts) behind the conditional swiping → deciding
- * claim, so two members finishing at once can't run it twice; the loser
- * just sees everyone done. A deal-more outcome may call Google.
+ * runs (lib/finish-batch.ts) and commits its outcome behind a conditional
+ * check on swiping and the batch, so two members finishing at once can't
+ * both land; the loser just sees everyone done. Nothing is written before
+ * that commit, so if the tally fails the session is still swiping and a
+ * repeat of this call runs it again. A deal-more outcome may call Google.
  */
 export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[id]/done-swiping">) {
   const { id } = await ctx.params;
