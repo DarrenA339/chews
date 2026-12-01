@@ -1,12 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import type { DealResult, DealSession } from "./deal";
-import { finishBatch, type FinishStore, type ResultRow, type SessionStatus } from "./finish-batch";
+import {
+  doneSwiping,
+  endSwiping,
+  finishBatch,
+  type FinishStore,
+  type ResultRow,
+  type SessionStatus,
+} from "./finish-batch";
 import { DEFAULT_FILTERS } from "./session-filters";
 import type { Swipe } from "./voting";
 
 const SESSION = "11111111-1111-4111-8111-111111111111";
 const A = "user-a";
 const B = "user-b";
+const STRANGER = "user-z";
 
 function session(overrides: Partial<DealSession> = {}): DealSession {
   return {
@@ -51,6 +59,14 @@ function memory(seed: { members?: string[]; places?: string[]; swipes?: Swipe[];
     failCommits: 0,
   };
   const store: FinishStore = {
+    // The mark_done_swiping SQL function: the batch check, the flip and the
+    // count under one lock on the session row, so nothing interleaves.
+    async markDone(_id, userId, batch) {
+      if (!members.includes(userId)) return { member: false, current: false, remaining: 0 };
+      if (db.status !== "swiping" || db.batch !== batch) return { member: true, current: false, remaining: 0 };
+      if (!db.done.includes(userId)) db.done.push(userId);
+      return { member: true, current: true, remaining: members.filter((id) => !db.done.includes(id)).length };
+    },
     async listMemberIds() {
       return members;
     },
@@ -338,5 +354,187 @@ describe("finishBatch: batches under 5 cards", () => {
 
     expect(await finishBatch({ store, deal }, session({ batch_size: 5 }))).toMatchObject({ step: "confirm-one" });
     expect(deal).not.toHaveBeenCalled();
+  });
+});
+
+describe("doneSwiping", () => {
+  /** The route's wiring: the store, a fresh read of the session, and the real finishBatch. */
+  function deps(db: Memory, store: FinishStore, deal: Deal = vi.fn<Deal>()) {
+    const finish = vi.fn((s: DealSession) => finishBatch({ store, deal }, s));
+    return { store, loadSession: async () => session({ status: db.status, batch: db.batch }), finish };
+  }
+  const input = (userId: string, batch = 1) => ({ sessionId: SESSION, userId, batch });
+  const split = [yes(A, "p1"), no(B, "p1"), yes(B, "p2"), no(A, "p2")];
+
+  it("does nothing for a batch the session has already moved on from", async () => {
+    const { db, store } = memory({ swipes: split });
+    // Batch 2 was dealt while this member's request for batch 1 was on its way.
+    db.batch = 2;
+    const d = deps(db, store);
+
+    expect(await doneSwiping(d, input(A, 1))).toEqual({ ok: true, stale: true });
+
+    expect(db.done).toEqual([]);
+    expect(d.finish).not.toHaveBeenCalled();
+    expect(db).toMatchObject({ status: "swiping", batch: 2, result: null, commits: 0 });
+  });
+
+  it("does nothing once picking is over", async () => {
+    const { db, store } = memory({ status: "deciding" });
+    const d = deps(db, store);
+
+    expect(await doneSwiping(d, input(A))).toEqual({ ok: true, stale: true });
+    expect(db.done).toEqual([]);
+    expect(d.finish).not.toHaveBeenCalled();
+  });
+
+  it("refuses someone who isn't in the session", async () => {
+    const { db, store } = memory();
+    expect(await doneSwiping(deps(db, store), input(STRANGER))).toEqual({ ok: false, code: "not_member" });
+    expect(db.done).toEqual([]);
+  });
+
+  it("only marks the member while someone is still picking", async () => {
+    const { db, store } = memory({ swipes: split });
+    const d = deps(db, store);
+
+    expect(await doneSwiping(d, input(A))).toEqual({ ok: true, stale: false, everyoneDone: false });
+
+    expect(db.done).toEqual([A]);
+    expect(d.finish).not.toHaveBeenCalled();
+    expect(db.status).toBe("swiping");
+  });
+
+  it("tallies the batch when the last member finishes", async () => {
+    const { db, store } = memory({ swipes: split });
+    const d = deps(db, store);
+    await doneSwiping(d, input(A));
+
+    const result = await doneSwiping(d, input(B));
+
+    expect(result).toMatchObject({
+      ok: true,
+      stale: false,
+      everyoneDone: true,
+      finished: { ok: true, step: "host-choice", status: "deciding" },
+    });
+    expect(db).toMatchObject({ status: "deciding", commits: 1, result: { finalists: ["p1", "p2"] } });
+  });
+
+  it("runs the tally again when the last member repeats the call after it failed", async () => {
+    const { db, store } = memory({ swipes: split });
+    const d = deps(db, store);
+    await doneSwiping(d, input(A));
+    db.failCommits = 1;
+
+    await expect(doneSwiping(d, input(B))).rejects.toThrow("commit_batch_result failed partway");
+
+    // B's flag landed, the tally did not: everyone is done and the batch is still open.
+    expect(db).toMatchObject({ status: "swiping", batch: 1, result: null, done: [A, B] });
+
+    // Already marked done, so this call flips nothing, and it still tallies.
+    const retry = await doneSwiping(d, input(B));
+
+    expect(retry).toMatchObject({ everyoneDone: true, finished: { ok: true, status: "deciding" } });
+    expect(db).toMatchObject({ status: "deciding", commits: 1 });
+  });
+
+  it("lets a member who was already done restart a tally that never landed", async () => {
+    const { db, store } = memory({ swipes: split });
+    db.done = [A, B];
+    const d = deps(db, store);
+
+    expect(await doneSwiping(d, input(A))).toMatchObject({ everyoneDone: true, finished: { ok: true } });
+    expect(db.status).toBe("deciding");
+  });
+
+  it("tallies once when two members finish at the same moment", async () => {
+    const { db, store } = memory({ swipes: split });
+    const d = deps(db, store);
+
+    const results = await Promise.all([doneSwiping(d, input(A)), doneSwiping(d, input(B))]);
+
+    // One of them was last, whichever order they landed in, so the tally ran.
+    expect(results.some((r) => r.ok && !r.stale && r.everyoneDone)).toBe(true);
+    expect(db.done.sort()).toEqual([A, B]);
+    expect(db).toMatchObject({ status: "deciding", commits: 1, result: { finalists: ["p1", "p2"] } });
+  });
+
+  it("deals one batch when the last two finish together and nothing qualified", async () => {
+    const { db, store } = memory({ swipes: [no(A, "p1"), no(B, "p1")] });
+    const d = deps(db, store, dealer(db));
+
+    await Promise.all([doneSwiping(d, input(A)), doneSwiping(d, input(B)), doneSwiping(d, input(B))]);
+
+    // Batch 2, not 3: the repeat found the session already on the next batch.
+    expect(db).toMatchObject({ status: "swiping", batch: 2, done: [], commits: 1 });
+  });
+
+  it("never tallies a different batch than the one the member was on", async () => {
+    const { db, store } = memory({ swipes: split });
+    db.done = [A];
+    const d = deps(db, store);
+    // The mark sees batch 1; by the time the session is read again batch 2 is out.
+    d.loadSession = async () => session({ batch: 2 });
+
+    const result = await doneSwiping(d, input(B));
+
+    expect(result).toMatchObject({ everyoneDone: true, finished: { ok: false, code: "conflict" } });
+    expect(d.finish).not.toHaveBeenCalled();
+  });
+});
+
+describe("endSwiping", () => {
+  const split = [yes(A, "p1"), no(B, "p1"), yes(B, "p2"), no(A, "p2")];
+
+  it("ends the batch the host is on and marks everyone done with the result", async () => {
+    const { db, store } = memory({ swipes: split });
+
+    const result = await endSwiping({ store, deal: vi.fn() }, { session: session(), batch: 1 });
+
+    expect(result).toMatchObject({ stale: false, finished: { step: "host-choice", status: "deciding" } });
+    expect(db).toMatchObject({ status: "deciding", done: [A, B], commits: 1 });
+  });
+
+  it("does nothing for an old batch", async () => {
+    const { db, store } = memory({ swipes: split });
+    db.batch = 2;
+    const deal = vi.fn<Deal>();
+
+    // The host's phone still showed batch 1 when they tapped.
+    expect(await endSwiping({ store, deal }, { session: session({ batch: 2 }), batch: 1 })).toEqual({ stale: true });
+
+    expect(db).toMatchObject({ status: "swiping", batch: 2, result: null, done: [], commits: 0 });
+    expect(db.claims).toHaveLength(0);
+    expect(deal).not.toHaveBeenCalled();
+  });
+
+  it("does nothing once picking is over", async () => {
+    const { db, store } = memory({ status: "deciding" });
+    expect(await endSwiping({ store, deal: vi.fn() }, { session: session({ status: "deciding" }), batch: 1 })).toEqual({
+      stale: true,
+    });
+    expect(db.claims).toHaveLength(0);
+  });
+
+  it("gives way when the last member's tally landed first", async () => {
+    const { db, store } = memory({ swipes: split });
+    // The host's request read the session while it was swiping; the commit finds it deciding.
+    db.status = "deciding";
+
+    expect(await endSwiping({ store, deal: vi.fn() }, { session: session(), batch: 1 })).toEqual({ stale: true });
+    expect(db.result).toBeNull();
+    expect(db.done).toEqual([]);
+  });
+
+  it("leaves the batch open when the tally fails, so the host can end it again", async () => {
+    const { db, store } = memory({ swipes: split });
+    db.failCommits = 1;
+
+    await expect(endSwiping({ store, deal: vi.fn() }, { session: session(), batch: 1 })).rejects.toThrow();
+    expect(db).toMatchObject({ status: "swiping", done: [], result: null });
+
+    expect(await endSwiping({ store, deal: vi.fn() }, { session: session(), batch: 1 })).toMatchObject({ stale: false });
+    expect(db).toMatchObject({ status: "deciding", done: [A, B] });
   });
 });

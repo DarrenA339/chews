@@ -20,8 +20,25 @@ export type BatchCommit = {
   endForAll: boolean;
 };
 
+/** What marking a member done found. */
+export type DoneMark = {
+  /** False: not in this session. Nothing was written. */
+  member: boolean;
+  /** False: the session is not swiping on the batch the caller named. Nothing was written. */
+  current: boolean;
+  /** Members still picking after this call. */
+  remaining: number;
+};
+
 /** The database side of finishing a batch, small enough to fake in memory (lib/supabase/finish-store.ts is real). */
 export type FinishStore = {
+  /**
+   * Marks a member done with `batch`, only while the session is swiping on
+   * exactly that batch (the mark_done_swiping SQL function, which holds the
+   * session row so a deal can't slip between the check and the flip, and so
+   * two members finishing together are counted one after the other).
+   */
+  markDone(sessionId: string, userId: string, batch: number): Promise<DoneMark>;
   listMemberIds(sessionId: string): Promise<string[]>;
   /** Every dealt place so far, in dealt order. */
   listDealtPlaceIds(sessionId: string): Promise<string[]>;
@@ -159,4 +176,71 @@ export async function finishBatch(
   });
   if (!won) return { ok: false, code: "conflict" };
   return { ok: true, step: step.kind, finalists, status, exhausted: step.kind === "deal-more" };
+}
+
+// ---------------------------------------------------------------------------
+// The two ways a batch ends: the last member finishes, or the host ends it
+// ---------------------------------------------------------------------------
+
+export type DoneDeps<S extends DealSession = DealSession> = {
+  store: Pick<FinishStore, "markDone">;
+  /** The session as it is now, read after the member was marked; null if it is gone. */
+  loadSession: () => Promise<S | null>;
+  /** Tallies the batch (finishBatch over the real stores, or a fake). */
+  finish: (session: S) => Promise<FinishResult>;
+};
+
+export type DoneInput = {
+  sessionId: string;
+  userId: string;
+  /** The batch the member's phone was showing when it finished. */
+  batch: number;
+};
+
+export type DoneResult =
+  | { ok: false; code: "not_member" }
+  /** The session is not swiping on that batch (any more): nothing was done. */
+  | { ok: true; stale: true }
+  | { ok: true; stale: false; everyoneDone: false }
+  | { ok: true; stale: false; everyoneDone: true; finished: FinishResult };
+
+/**
+ * A member finished their deck (the done-swiping route). The phone says
+ * which batch it was on, and a call for any other batch does nothing: a
+ * request that arrives after the next batch was dealt must not mark the
+ * member done with cards they have not seen.
+ *
+ * Once nobody is left, the batch is tallied, whether or not this call was
+ * the one that flipped the flag. So when a tally fails, the same member
+ * repeating the call runs it again instead of finding themselves "already
+ * done" with nothing left to trigger it.
+ */
+export async function doneSwiping<S extends DealSession>(deps: DoneDeps<S>, input: DoneInput): Promise<DoneResult> {
+  const mark = await deps.store.markDone(input.sessionId, input.userId, input.batch);
+  if (!mark.member) return { ok: false, code: "not_member" };
+  if (!mark.current) return { ok: true, stale: true };
+  if (mark.remaining > 0) return { ok: true, stale: false, everyoneDone: false };
+
+  const session = await deps.loadSession();
+  // Finished by someone else between the mark and this read. Never tally a
+  // batch other than the one this member was on.
+  if (!session || session.status !== "swiping" || session.batch !== input.batch) {
+    return { ok: true, stale: false, everyoneDone: true, finished: { ok: false, code: "conflict" } };
+  }
+  return { ok: true, stale: false, everyoneDone: true, finished: await deps.finish(session) };
+}
+
+export type EndResult = { stale: true } | { stale: false; finished: Extract<FinishResult, { ok: true }> };
+
+/**
+ * The host ends picking for everyone (the end-swiping route), for the batch
+ * their phone was showing. If the session has moved on from that batch,
+ * whether by this tap's twin or by the last member finishing, nothing is
+ * done: ending batch N must never cut batch N + 1 short.
+ */
+export async function endSwiping(deps: FinishDeps, input: { session: DealSession; batch: number }): Promise<EndResult> {
+  const { session, batch } = input;
+  if (session.status !== "swiping" || session.batch !== batch) return { stale: true };
+  const finished = await finishBatch(deps, session, { endForAll: true });
+  return finished.ok ? { stale: false, finished } : { stale: true };
 }

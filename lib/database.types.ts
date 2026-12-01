@@ -383,6 +383,14 @@ export type Database = {
           status: Database["public"]["Enums"]["session_status"]
         }[]
       }
+      mark_done_swiping: {
+        Args: { p_batch: number; p_session_id: string; p_user_id: string }
+        Returns: {
+          is_current: boolean
+          is_member: boolean
+          remaining: number
+        }[]
+      }
     }
     Enums: {
       deck_mix: "adds_only" | "mostly_adds" | "half" | "mostly_new"

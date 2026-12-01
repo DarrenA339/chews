@@ -76,7 +76,7 @@ The trust boundary is the edge of the "Browser" box. The browser holds only `NEX
 | `components/layout/` | Responsive shells: `AppShell`, `FlowScreen`, `WideScreen`/`TwoColumn`, `Brand`, bottom-bar height reporting | `flow-screen.tsx`, `two-column.tsx`, `bottom-bar.tsx`, `use-desktop.ts` | Every screen |
 | `components/ui/` | Primitives: sheet, toast, slider, segmented control, area field, avatar, button | `sheet.tsx`, `toast.tsx`, `area-field.tsx`, `segmented.tsx`, `slider.tsx` | Screens |
 | `components/filters/` | The one filters editor | `filters-form.tsx` | Create, explore Filters sheet |
-| `supabase/migrations/` | Schema, RLS, grants, triggers, RPC, transition commits; 8 migrations | see [Data model](#4-data-model) | `lib/database.types.ts`, `scripts/rls-check.mts` |
+| `supabase/migrations/` | Schema, RLS, grants, triggers, RPC, transition commits; 9 migrations | see [Data model](#4-data-model) | `lib/database.types.ts`, `scripts/rls-check.mts` |
 | `scripts/` | `rls-check.mts`: three anonymous users against the dev project prove the RLS and grant rules | `rls-check.mts` | `npm run rls:check` |
 | `docs/` | Spec, brand notes, this guide | `SPEC.md`, `brand/README.md`, `ARCHITECTURE.md` | Humans |
 
@@ -188,6 +188,7 @@ Database-side rules besides policies:
 - **Ready reset.** `sessions_reset_ready` clears `members.ready` when status leaves `lobby` (`ready_batch_size_deck_mix.sql:54-73`).
 - **`join_session`.** A security-definer RPC that locks the session row, refuses `done` and full sessions, picks a free color, and rounds lat/lng to 3 decimals (`session_flow.sql:48-120`).
 - **Transition commits.** `commit_deal`, `commit_batch_result`, `commit_go_with_it` and `commit_ranking` (`transition_commits.sql`): each claims a status change with a conditional update and writes everything that depends on it in the same transaction, returning whether it won. Security invoker, in `public` so `admin.rpc` reaches them, executable only by `service_role` (see [Session lifecycle](#5-session-lifecycle)).
+- **`mark_done_swiping`.** Marks a member done with the batch their phone named, only while the session is swiping on that batch, and returns how many are still picking (`mark_done_swiping.sql`). It takes `for no key update` on the session row first, which keeps a deal's flag reset from landing between the check and the flip, and makes two members finishing together count one after the other. Same grants as the transition commits.
 - **Realtime publication.** `sessions`, `members` (`initial_schema.sql:244`) and `restaurants` (`schema_catch_up.sql:200`).
 
 ## 5. Session lifecycle
@@ -223,7 +224,7 @@ Dealing, a batch's result, go-with-it and the end of ranking each make their cla
 | deciding → done | `go-with-it` route via `goWithIt` (`lib/supabase/finish-store.ts`), SQL `commit_go_with_it` | `where status = 'deciding' and batch = N` | Double tap; a session ending without its winner |
 | ranking → done | `finishRanking` via `commitRanking` (`lib/finish-ranking.ts`, `lib/supabase/rank-store.ts`), SQL `commit_ranking` | `where status = 'ranking'` | The last ballot and the host's Decide without both ending the round; the loser writes no result |
 | lobby settings | `PATCH /api/sessions/[id]` (`app/api/sessions/[id]/route.ts:70-81`) | `where status = 'lobby'` | Changing the method, batch size or mix after Start |
-| member done flags | `done-swiping` (`done-swiping/route.ts:27-33`) | `where done_swiping = false` | A second tab or tap double-counting |
+| member done flags | `done-swiping` via `doneSwiping` and `markDone` (`lib/finish-batch.ts`, `lib/supabase/finish-store.ts`), SQL `mark_done_swiping` | Session row locked `where status = 'swiping' and batch = N` (the batch the phone sent), then `done_swiping = true where not done_swiping` | A second tab or tap double-counting; a late request marking the member done for the next batch; two members finishing together each counting the other as still picking |
 
 ## 6. Key flows
 
@@ -355,12 +356,13 @@ sequenceDiagram
     M->>SB: insert swipes (on 23505: update value)
     SB->>SB: veto trigger spends vetoes_left or rejects
   end
-  M->>API: POST done-swiping (empty deck)
-  API->>SB: done_swiping = true where false
-  API->>SB: count members not done
-  alt someone still swiping
+  M->>API: POST done-swiping with the batch (deck finished and its cards loaded)
+  API->>SB: rpc mark_done_swiping: lock session where swiping and batch = N, flip the flag, count who is left
+  alt not the current batch
+    API-->>M: stale, nothing written
+  else someone still swiping
     API-->>M: everyoneDone false
-  else last one
+  else nobody left (whoever flipped last)
     API->>SB: read members, dealt places, all swipes
     API->>API: tally and nextStep (lib/voting.ts)
     alt deal-more
@@ -373,7 +375,7 @@ sequenceDiagram
   H->>API: POST final-round, go-with-it, deal, or widen
 ```
 
-Sources: `swipe-screen.tsx:73-181`, `swipes.ts:25-43`, `app/api/sessions/[id]/done-swiping/route.ts:16-72`, `lib/finish-batch.ts:64-123`, `deciding-view.tsx:72-133`. Nothing is written before the commit, so a failure leaves the session swiping on batch N and the same call can be repeated. The host's End picking (`end-swiping/route.ts`) runs the same `finishWithGoogle` with `endForAll`, which marks every member done inside the result commit. Guests in `deciding` see "Waiting for the host" and the finalist names with no counts.
+Sources: `swipe-screen.tsx:73-181`, `swipes.ts:25-43`, `app/api/sessions/[id]/done-swiping/route.ts:16-72`, `lib/finish-batch.ts:64-123`, `deciding-view.tsx:72-133`. Nothing is written before the commit, so a failure leaves the session swiping on batch N and the same call can be repeated. The phone does that itself: `use-done-swiping.ts` retries twice through `lib/retry.ts`, then the done screen shows an inline error with Try again. The host's End picking (`end-swiping/route.ts`, `endSwiping` in `lib/finish-batch.ts`) also names its batch and does nothing for an old one; it runs the same `finishBatch` with `endForAll`, which marks every member done inside the result commit. Guests in `deciding` see "Waiting for the host" and the finalist names with no counts.
 
 ### 6f. Final round to winner
 
@@ -503,7 +505,6 @@ Items marked "by inspection" were found by reading the code and have not been re
 
 | Issue | Where |
 | --- | --- |
-| `done-swiping` doesn't check the batch number. The swipe screen now waits for the batch's cards before it posts (`batchLoaded`), which closes the empty-deck case, but a request sent for batch N that arrives after batch N + 1 was dealt still marks the member done for N + 1 | `swipe-screen.tsx`, `done-swiping/route.ts` |
 | Swipes have no status or dealt-card check: a member can write swipes on undealt rows (they count once dealt) or change swipes during `ranking`, which feeds the yes-count tie-break | `initial_schema.sql:181-188`, `lib/finish-ranking.ts:62` |
 | The add cap can overshoot (two adds at 39 → 41); an add racing Start lands undealt and goes into a later batch. Both are documented as accepted | `lib/adds.ts:63-65` |
 
@@ -511,7 +512,7 @@ Items marked "by inspection" were found by reading the code and have not been re
 
 | Issue | Where |
 | --- | --- |
-| A `done-swiping` failure is only `console.warn`ed, while the done view always counts the viewer as done, so the group can stall silently | `swipe-screen.tsx:177`, `done-view.tsx:46` |
+| If the last member's `done-swiping` fails all three tries and they close the tab without tapping Try again, the others wait on "Everyone's done" or on that member. A reload by any member whose row is already done restarts the tally only when every row is done; otherwise the host's End picking is the way out. Nothing tells the host that | `swipe/use-done-swiping.ts`, `done-view.tsx` |
 | `statusRef` is never updated after mount. It works today because each status renders a different component, except across a fast `swiping → deciding → swiping` auto-deal | `use-session-live.ts:56,65` |
 | Any unknown status falls through to `WinnerView`, which has no live subscription | `session-gate.tsx:122-135` |
 | `deciding-view` treats "no finalists" as exhausted, which also covers a missing `results` row. No transition leaves `deciding` without one any more (the status and the row are one commit), so this only matters for a row removed by hand | `deciding/deciding-view.tsx:72` |
@@ -522,7 +523,7 @@ Items marked "by inspection" were found by reading the code and have not been re
 ### Untested paths
 
 - No tests for any route handler, any `lib/supabase/*-store.ts` adapter, `lib/session-filters.ts`, `lib/restaurants.ts`, `lib/join-code.ts`, or any React component. `vitest.config.mts` only includes `lib/**/*.test.ts`.
-- The SQL (RLS, the veto trigger, `join_session`, the ready reset, the transition commit functions) is checked only by `scripts/rls-check.mts`. It runs by hand against the shared dev project, not in CI.
+- The SQL (RLS, the veto trigger, `join_session`, the ready reset, the transition commit functions, `mark_done_swiping`) is checked only by `scripts/rls-check.mts`. It runs by hand against the shared dev project, not in CI.
 - No end-to-end test of a full session. Concurrency claims rest on the conditional updates above.
 - There are no TODO or FIXME comments in the code.
 

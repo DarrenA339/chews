@@ -45,18 +45,31 @@ export async function startSession(id: string) {
   return (await response.json()) as BatchSummary & { status: string };
 }
 
-/** I finished the current batch. Safe to repeat: the server flips the flag once. */
-export async function markDoneSwiping(id: string) {
-  const response = await fetch(`/api/sessions/${id}/done-swiping`, { method: "POST" });
+/**
+ * I finished batch `batch`. Safe to repeat: the server flips the flag once,
+ * and does nothing (`stale`) if the session has moved on from that batch.
+ */
+export async function markDoneSwiping(id: string, batch: number) {
+  const response = await fetch(`/api/sessions/${id}/done-swiping`, {
+    method: "POST",
+    headers: json,
+    body: JSON.stringify({ batch }),
+  });
   if (!response.ok) return fail(response, "Couldn’t save that.");
-  return (await response.json()) as { done: true; batch: number; everyoneDone: boolean };
+  return (await response.json()) as
+    | { done: true; batch: number; everyoneDone: boolean }
+    | { done: false; stale: true };
 }
 
-/** Host only, while swiping: end the batch for everyone. */
-export async function endSwiping(id: string) {
-  const response = await fetch(`/api/sessions/${id}/end-swiping`, { method: "POST" });
+/** Host only, while swiping: end batch `batch` for everyone. Does nothing (`stale`) if it is already over. */
+export async function endSwiping(id: string, batch: number) {
+  const response = await fetch(`/api/sessions/${id}/end-swiping`, {
+    method: "POST",
+    headers: json,
+    body: JSON.stringify({ batch }),
+  });
   if (!response.ok) return fail(response, "Couldn’t end picking.");
-  return (await response.json()) as { batch: number; everyoneDone: true };
+  return (await response.json()) as { batch: number; everyoneDone: true } | { stale: true };
 }
 
 /** Host only, from deciding: the finalists go to the final round. */

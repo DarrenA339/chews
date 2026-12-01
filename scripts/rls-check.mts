@@ -16,10 +16,11 @@
  *     batch_size or deck_mix from a client.
  *   - the `anon` role has no table access, and server-owned columns can't be
  *     written from a client.
- *   - the transition commit functions (commit_deal and the rest): no member
- *     and no anonymous caller can execute them, and with the secret key a
- *     stale claim writes nothing and a commit that fails partway rolls back
- *     whole.
+ *   - the transition commit functions (commit_deal and the rest) and
+ *     mark_done_swiping: no member and no anonymous caller can execute them,
+ *     and with the secret key a stale claim writes nothing, a commit that
+ *     fails partway rolls back whole, a done call for an old batch does
+ *     nothing, and two members finishing at once are counted in turn.
  *
  *   npm run rls:check
  *   (= node --env-file=.env.local scripts/rls-check.mts)
@@ -949,6 +950,10 @@ async function main() {
               p_runner_up: NONE,
             }),
           ],
+          [
+            "mark_done_swiping",
+            await client.rpc("mark_done_swiping", { p_session_id: scratch_id, p_user_id: b.id, p_batch: 0 }),
+          ],
         ] as const;
         for (const [fn, { error }] of attempts) {
           check(
@@ -1042,6 +1047,69 @@ async function main() {
           !againError && again === false && after.row?.batch === 1,
           againError ?? after.row,
         );
+      }
+
+      // Done swiping: only for the batch the session is on, and counted one member at a time.
+      {
+        const mark = (userId: string, batch: number) =>
+          admin.rpc("mark_done_swiping", { p_session_id: scratch_id, p_user_id: userId, p_batch: batch }).single();
+        const doneFlags = async () => {
+          const { data } = await admin.from("members").select("user_id, done_swiping").eq("session_id", scratch_id);
+          return Object.fromEntries((data ?? []).map((m) => [m.user_id, m.done_swiping]));
+        };
+
+        const { data: old, error: oldError } = await mark(b.id, 0);
+        const afterOld = await doneFlags();
+        check(
+          "mark_done_swiping for an old batch does nothing",
+          !oldError && old?.is_member === true && old.is_current === false && afterOld[b.id] === false,
+          oldError ?? { old, afterOld },
+        );
+        const { data: early } = await mark(b.id, 2);
+        check(
+          "nor for a batch that hasn't been dealt",
+          early?.is_current === false && (await doneFlags())[b.id] === false,
+          early,
+        );
+        const { data: outsider, error: outsiderError } = await mark(c.id, 1);
+        check(
+          "someone outside the session is not marked",
+          !outsiderError && outsider?.is_member === false && outsider.is_current === false,
+          outsiderError ?? outsider,
+        );
+
+        const { error: resetError } = await admin
+          .from("members")
+          .update({ done_swiping: false })
+          .eq("session_id", scratch_id);
+        if (resetError) fatal("reset scratch done flags", resetError);
+        // Sent together: without the lock each would count the other as still picking.
+        const both = await Promise.all([mark(a.id, 1), mark(b.id, 1)]);
+        const left = both.map((r) => r.data?.remaining).sort();
+        const afterBoth = await doneFlags();
+        check(
+          "two members finishing at the same moment: both are marked, and one of them is told nobody is left",
+          both.every((r) => !r.error && r.data?.is_current) &&
+            left[0] === 0 &&
+            left[1] !== undefined &&
+            left[1] <= 1 &&
+            afterBoth[a.id] === true &&
+            afterBoth[b.id] === true,
+          { left, afterBoth, errors: both.map((r) => r.error) },
+        );
+        const { data: repeat } = await mark(b.id, 1);
+        check(
+          "a repeat by a member who is already done still reports nobody left",
+          repeat?.is_current === true && repeat.remaining === 0,
+          repeat,
+        );
+
+        // Back to nobody done, so the next block's "marks everyone done" means something.
+        const { error: againError } = await admin
+          .from("members")
+          .update({ done_swiping: false })
+          .eq("session_id", scratch_id);
+        if (againError) fatal("reset scratch done flags", againError);
       }
 
       // Finish the batch: the status, the result row and the done flags together.
