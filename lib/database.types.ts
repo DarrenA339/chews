@@ -328,6 +328,48 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      commit_batch_result: {
+        Args: {
+          p_batch: number
+          p_end_for_all: boolean
+          p_finalists: string[]
+          p_runner_up: string
+          p_session_id: string
+          p_status: Database["public"]["Enums"]["session_status"]
+          p_winner: string
+        }
+        Returns: boolean
+      }
+      commit_deal: {
+        Args: {
+          p_adds: string[]
+          p_batch: number
+          p_filters: Json
+          p_fresh: Json
+          p_from: Database["public"]["Enums"]["session_status"]
+          p_idle: string[]
+          p_page_token: string
+          p_pool: Json
+          p_search_body: Json
+          p_session_id: string
+          p_yes: Json
+        }
+        Returns: boolean
+      }
+      commit_go_with_it: {
+        Args: { p_batch: number; p_session_id: string; p_winner: string }
+        Returns: boolean
+      }
+      commit_ranking: {
+        Args: {
+          p_finalists: string[]
+          p_runner_up: string
+          p_scores: Json
+          p_session_id: string
+          p_winner: string
+        }
+        Returns: boolean
+      }
       join_session: {
         Args: {
           p_code: string

@@ -16,7 +16,18 @@ function memory(seed: {
   ratings?: Record<string, number | null>;
   status?: string;
 }) {
-  const db = { status: seed.status ?? "ranking", result: null as ResultRow | null, claims: 0 };
+  const db = {
+    status: seed.status ?? "ranking",
+    /** What a commit wrote: the final order and scores. Null until one wins. */
+    result: null as ResultRow | null,
+    /** Every commit attempted, won or lost. */
+    claims: 0,
+    /** Commits that won and were written. */
+    commits: 0,
+    /** Make the next N commits throw partway, the way a failed statement aborts the SQL function. */
+    failCommits: 0,
+    ballotReads: 0,
+  };
   const store: RankStore = {
     async listMemberIds() {
       return [A, B, C];
@@ -29,18 +40,24 @@ function memory(seed: {
       return seed.swipes ?? [];
     },
     async listBallots() {
+      db.ballotReads += 1;
       return seed.ballots ?? [];
     },
     async getFinalists() {
       return seed.finalists === undefined ? ["p1", "p2", "p3"] : seed.finalists;
     },
-    async saveResult(row) {
-      db.result = row;
-    },
-    async claimDone() {
+    // The commit_ranking SQL function: the claim and the result in one
+    // transaction, so a failure partway leaves the round open with no scores.
+    async commitRanking(row) {
       db.claims += 1;
       if (db.status !== "ranking") return false;
+      if (db.failCommits > 0) {
+        db.failCommits -= 1;
+        throw new Error("commit_ranking failed partway");
+      }
       db.status = "done";
+      db.result = row;
+      db.commits += 1;
       return true;
     },
   };
@@ -102,11 +119,59 @@ describe("finishRanking", () => {
     expect(db.result).toBeNull();
   });
 
-  it("reports a conflict when another finisher claimed done first", async () => {
+  it("reports a conflict and writes nothing when another finisher claimed done first", async () => {
     const { db, store } = memory({ ballots: [{ pick: "p1" }] });
-    store.claimDone = async () => false;
+    db.status = "done";
     expect(await finishRanking(store, session("plurality"))).toEqual({ ok: false, code: "conflict" });
-    expect(db.result).not.toBeNull();
+    expect(db.result).toBeNull();
+    expect(db.claims).toBe(1);
+  });
+
+  it("leaves the round open with no scores when the commit fails, and the retry ends it", async () => {
+    const { db, store } = memory({ ballots: [{ pick: "p2" }, { pick: "p2" }, { pick: "p1" }] });
+    db.failCommits = 1;
+
+    await expect(finishRanking(store, session("plurality"))).rejects.toThrow("commit_ranking failed partway");
+
+    expect(db.status).toBe("ranking");
+    expect(db.result).toBeNull();
+
+    const retry = await finishRanking(store, session("plurality"));
+
+    expect(retry).toMatchObject({ ok: true, order: ["p2", "p1", "p3"] });
+    expect(db.status).toBe("done");
+    expect(db.result).toMatchObject({ winner_place_id: "p2", scores: { p1: 1, p2: 2, p3: 0 } });
+    expect(db.commits).toBe(1);
+  });
+
+  it("ends the round once when the last ballot and the host's Decide without race", async () => {
+    const { db, store } = memory({});
+    // The host's call reads two ballots; the last member's call, a moment later, reads all three.
+    const reads: Json[][] = [
+      [{ pick: "p1" }, { pick: "p1" }],
+      [{ pick: "p1" }, { pick: "p2" }, { pick: "p2" }],
+    ];
+    store.listBallots = async () => reads[db.ballotReads++] ?? [];
+
+    const results = await Promise.all([
+      finishRanking(store, session("plurality")),
+      finishRanking(store, session("plurality")),
+    ]);
+
+    const won = results.filter((r) => r.ok);
+    expect(won).toHaveLength(1);
+    expect(results.filter((r) => !r.ok)).toEqual([{ ok: false, code: "conflict" }]);
+    expect(db.commits).toBe(1);
+    // The stored result is the winner's own, whole: the loser overwrote none of it.
+    const winner = won[0];
+    if (!winner.ok) throw new Error("failed");
+    expect(db.result).toEqual({
+      session_id: SESSION,
+      finalists: winner.order,
+      scores: winner.scores,
+      winner_place_id: winner.order[0],
+      runner_up_place_id: winner.order[1],
+    });
   });
 
   it("refuses without finalists", async () => {

@@ -6,7 +6,6 @@ import { googlePlaces } from "@/lib/places/google";
 import { DISTANCES_MI, parseFilters } from "@/lib/session-filters";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { adminDealStore } from "@/lib/supabase/deal-store";
-import { adminFinishStore } from "@/lib/supabase/finish-store";
 import { viewerLocation, visitorUser } from "@/lib/supabase/visitor";
 
 /**
@@ -51,10 +50,9 @@ export async function POST(_request: Request, ctx: RouteContext<"/api/sessions/[
       {
         session: { ...session, filters: widened, search_body: null, page_token: null },
         hostLocation,
-        start: false,
+        from: "deciding",
       },
     );
-    if (result.ok) await adminFinishStore(admin).clearResult(id);
     if (!result.ok) {
       return result.code === "nothing_to_deal"
         ? bad(`Still nothing within ${next} mi. Widen again or try later.`, 409, "exhausted")

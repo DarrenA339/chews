@@ -59,6 +59,16 @@ export function adminFinishStore(admin = supabaseAdmin()): FinishStore {
       const { error } = await admin.from("results").delete().eq("session_id", sessionId);
       if (error) throw error;
     },
+
+    async goWithIt(sessionId, batch, winner) {
+      const { data, error } = await admin.rpc("commit_go_with_it", {
+        p_session_id: sessionId,
+        p_batch: batch,
+        p_winner: winner,
+      });
+      if (error) throw error;
+      return data;
+    },
   };
 }
 
@@ -86,7 +96,7 @@ export async function finishWithGoogle(
     {
       store: adminFinishStore(admin),
       deal: (next) =>
-        dealBatch({ store: adminDealStore(admin), places: googlePlaces(calls) }, { session: next, hostLocation, start: false }),
+        dealBatch({ store: adminDealStore(admin), places: googlePlaces(calls) }, { session: next, hostLocation, from: "deciding" }),
     },
     session,
   );

@@ -76,7 +76,7 @@ The trust boundary is the edge of the "Browser" box. The browser holds only `NEX
 | `components/layout/` | Responsive shells: `AppShell`, `FlowScreen`, `WideScreen`/`TwoColumn`, `Brand`, bottom-bar height reporting | `flow-screen.tsx`, `two-column.tsx`, `bottom-bar.tsx`, `use-desktop.ts` | Every screen |
 | `components/ui/` | Primitives: sheet, toast, slider, segmented control, area field, avatar, button | `sheet.tsx`, `toast.tsx`, `area-field.tsx`, `segmented.tsx`, `slider.tsx` | Screens |
 | `components/filters/` | The one filters editor | `filters-form.tsx` | Create, explore Filters sheet |
-| `supabase/migrations/` | Schema, RLS, grants, triggers, RPC; 7 migrations | see [Data model](#4-data-model) | `lib/database.types.ts`, `scripts/rls-check.mts` |
+| `supabase/migrations/` | Schema, RLS, grants, triggers, RPC, transition commits; 8 migrations | see [Data model](#4-data-model) | `lib/database.types.ts`, `scripts/rls-check.mts` |
 | `scripts/` | `rls-check.mts`: three anonymous users against the dev project prove the RLS and grant rules | `rls-check.mts` | `npm run rls:check` |
 | `docs/` | Spec, brand notes, this guide | `SPEC.md`, `brand/README.md`, `ARCHITECTURE.md` | Humans |
 
@@ -187,6 +187,7 @@ Database-side rules besides policies:
 - **Veto cap.** `private.enforce_veto_limit` runs before insert, update of `value`, or delete on `swipes`. It decrements `members.vetoes_left` with `where vetoes_left > 0` and raises `check_violation` when nothing was updated, and it refunds on veto → yes/no or delete (`schema_catch_up.sql:118-161`).
 - **Ready reset.** `sessions_reset_ready` clears `members.ready` when status leaves `lobby` (`ready_batch_size_deck_mix.sql:54-73`).
 - **`join_session`.** A security-definer RPC that locks the session row, refuses `done` and full sessions, picks a free color, and rounds lat/lng to 3 decimals (`session_flow.sql:48-120`).
+- **Transition commits.** `commit_deal`, `commit_batch_result`, `commit_go_with_it` and `commit_ranking` (`transition_commits.sql`): each claims a status change with a conditional update and writes everything that depends on it in the same transaction, returning whether it won. Security invoker, in `public` so `admin.rpc` reaches them, executable only by `service_role` (see [Session lifecycle](#5-session-lifecycle)).
 - **Realtime publication.** `sessions`, `members` (`initial_schema.sql:244`) and `restaurants` (`schema_catch_up.sql:200`).
 
 ## 5. Session lifecycle
@@ -196,25 +197,27 @@ Database-side rules besides policies:
 ```mermaid
 stateDiagram-v2
   [*] --> lobby: POST /api/sessions
-  lobby --> swiping: start (claimBatch)
+  lobby --> swiping: start (commit_deal)
   swiping --> deciding: done-swiping or end-swiping (claimFinish)
-  deciding --> swiping: auto deal-more, deal, or widen (claimBatch)
+  deciding --> swiping: auto deal-more, deal, or widen (commit_deal)
   deciding --> ranking: tally finds several unanimous, or final-round
   deciding --> done: tally finds one unanimous, or go-with-it
-  ranking --> done: last ballot or end-ranking (claimDone)
+  ranking --> done: last ballot or end-ranking (commit_ranking)
   done --> [*]
 ```
 
 Every batch tally passes through `deciding`, even when it immediately leaves again: `finishBatch` first claims `swiping → deciding`, then moves on depending on `nextStep` (`lib/finish-batch.ts:66-121`). The spec's diagram (`docs/SPEC.md:118-132`) draws a separate "Tally" state and arrows like `Tally → Result`; in the database those are `deciding → done` and `deciding → ranking`.
 
+Dealing, go-with-it and the end of ranking each make their claim and every write that depends on it inside one SQL function (`supabase/migrations/20261201045304_transition_commits.sql`), called with `admin.rpc`. The function does the conditional update first and returns `false` if it matched no row; otherwise it writes the rest in the same transaction, so a failed statement rolls the claim back too.
+
 | Transition | Code | Conditional update | Race it prevents |
 | --- | --- | --- | --- |
-| lobby → swiping | `dealBatch` via `claimBatch` (`lib/deal.ts:250-255`, `lib/supabase/deal-store.ts:46-56`) | `where status = 'lobby' and batch = 0` | Two Start taps dealing two batch 1s. Google is called before the claim, so a loser wastes at most one search (`lib/deal.ts:150-151`) |
+| lobby → swiping | `dealBatch` via `commitDeal` (`lib/deal.ts`, `lib/supabase/deal-store.ts`), SQL `commit_deal` | `where status = 'lobby' and batch = 0` | Two Start taps dealing two batch 1s. Google is called before the commit, so a loser wastes at most one search and writes nothing |
 | swiping → deciding | `finishBatch` via `claimFinish` (`lib/finish-batch.ts:67`, `lib/supabase/finish-store.ts:36-46`) | `where status = 'swiping' and batch = N` | The last two members finishing at once, or the host's End picking racing the last swipe, tallying twice |
-| deciding → swiping | `dealBatch` (same `claimBatch`), called by `finishBatch` on deal-more, `deal`, or `widen` | `where status = 'deciding' and batch = N` | A double tap on Deal N more dealing two batches |
+| deciding → swiping | `dealBatch` (same `commitDeal`), called by `finishBatch` on deal-more, `deal`, or `widen` | `where status = 'deciding' and batch = N` | A double tap on Deal N more dealing two batches |
 | deciding → ranking | `finishBatch` `setStatus` (`finish-store.ts:48-51`); `final-round` route (`app/api/sessions/[id]/final-round/route.ts:26-36`) | `where status = 'deciding'` | Double tap; the host acting while the tally is still writing |
-| deciding → done | `finishBatch` `setStatus`; `go-with-it` route (`go-with-it/route.ts:27-37`) | `where status = 'deciding'` | Same |
-| ranking → done | `finishRanking` via `claimDone` (`lib/finish-ranking.ts:76`, `lib/supabase/rank-store.ts:54-64`) | `where status = 'ranking'` | The last ballot and the host's Decide without both ending the round |
+| deciding → done | `finishBatch` `setStatus`; `go-with-it` route via `goWithIt` (`lib/supabase/finish-store.ts`), SQL `commit_go_with_it` | `where status = 'deciding'` (and `batch = N` for go-with-it) | Same |
+| ranking → done | `finishRanking` via `commitRanking` (`lib/finish-ranking.ts`, `lib/supabase/rank-store.ts`), SQL `commit_ranking` | `where status = 'ranking'` | The last ballot and the host's Decide without both ending the round; the loser writes no result |
 | lobby settings | `PATCH /api/sessions/[id]` (`app/api/sessions/[id]/route.ts:70-81`) | `where status = 'lobby'` | Changing the method, batch size or mix after Start |
 | member done flags | `done-swiping` (`done-swiping/route.ts:27-33`) | `where done_swiping = false` | A second tab or tap double-counting |
 
@@ -327,15 +330,14 @@ sequenceDiagram
     end
   end
   API->>G: photo media per dealt suggestion (5 at a time)
-  API->>SB: claimBatch: status swiping, batch+1, search_body, page_token
-  API->>SB: insert dealt and spare suggestions, stamp pool and adds
-  API->>SB: adders' automatic yes, reset done flags, mark idle members done
+  API->>SB: rpc commit_deal (one transaction): claim swiping and batch+1 with search_body and page_token,
+  Note over API,SB: insert dealt and spare suggestions, stamp pool and adds, adders' automatic yes, reset done flags (idle members done), drop finalists
   API-->>H: batch, cards, exhausted
   SB-->>O: RT: sessions, restaurants, members events
   O->>O: refetch, status changed, router.refresh to SwipeScreen
 ```
 
-Sources: `app/api/sessions/[id]/start/route.ts:18-66`, `lib/deal.ts:153-290`. The deal route is the same call from `deciding` (`app/api/sessions/[id]/deal/route.ts:20-68`) and then deletes the `results` row. Widen first rewrites `filters.distanceMi` one step wider and nulls `search_body` and `page_token`, then deals (`widen/route.ts:32-57`).
+Sources: `app/api/sessions/[id]/start/route.ts:18-66`, `lib/deal.ts:153-290`. The deal route is the same call from `deciding` (`app/api/sessions/[id]/deal/route.ts`); the commit deletes the `results` row along with everything else. Widen first rewrites `filters.distanceMi` one step wider and nulls `search_body` and `page_token`, then deals (`widen/route.ts:32-57`).
 
 ### 6e. Swiping, the tally and the host's choice
 
@@ -385,8 +387,7 @@ sequenceDiagram
   alt last ballot
     API->>SB: read members, dealt places with ratings, swipes, ballots
     API->>API: tally, score, pickWinner
-    API->>SB: upsert results with order, scores, winner, runner-up
-    API->>SB: claimDone ranking to done
+    API->>SB: rpc commit_ranking (one transaction): claim ranking to done, write order, scores, winner, runner-up
   end
   opt host gives up waiting
     H->>API: POST end-ranking (needs at least 1 ballot)
@@ -456,7 +457,7 @@ Every call goes through `lib/places/google.ts`, which sets an explicit field mas
 | **Server-only Google keys** (`google.ts:1,107-109`) | Places JS in the browser with a referrer-restricted key | Field masks, caching rules, quotas and cost logging live in one place, and the key can't be lifted | Every lookup is a server round-trip. The Maps JS key is still public, but it is restricted |
 | **Insert then update, never upsert from the browser** (`swipes.ts:25-43`) | `upsert` | PostgREST upsert writes every payload column, including key columns the grant doesn't allow on update, so it fails or overreaches. Insert-then-update fits the column-limited grants | Two round-trips when re-voting a card. (Server code does upsert with the secret key: `ballot/route.ts:69-71`, `deal-store.ts:72,90`, `finish-store.ts:54`) |
 | **`join_session` RPC** (`session_flow.sql:48-120`) | Let clients insert `members`; a join route with the secret key | A non-member can't read `sessions` by code, so the function resolves the code, locks the row (cap and color race) and returns only id and status | Logic lives in SQL, tested only by `rls-check`. The Join preview needs a secret-key read on the server (`session-gate.tsx:141-160`) |
-| **Conditional status updates** (`deal-store.ts:46-56`, `finish-store.ts:36-51`, `rank-store.ts:54-64`) | Transactions or advisory locks; a queue | Stateless route handlers on Vercel with no shared lock. `update ... where status = X and batch = N` is atomic and cheap | Multi-step writes after a claim are not in one transaction (see 10) |
+| **Conditional status updates, each inside one SQL function with its writes** (`transition_commits.sql`; `deal-store.ts`, `finish-store.ts`, `rank-store.ts`) | A claim followed by separate Data API writes (the first version, which could stop halfway); advisory locks; a queue | Stateless route handlers on Vercel with no shared lock. `update ... where status = X and batch = N` is atomic and cheap, and a function call is one transaction, so the claim and what depends on it land together or not at all | The write half of each transition lives in SQL, checked only by `rls-check`. `finishBatch` still claims `swiping → deciding` before it tallies (see 10) |
 | **Resolve each photo once per card** (`deal.ts:232-248`, `adds.ts:91-99`) | Proxy `/photo?name=` per viewer; resolve photos for the whole pool | One billed photo per card however many phones load it. Pool cards cost nothing until dealt | Stored `photoUri`s are Google-hosted URLs that may expire over a long-lived session |
 | **Adds before suggestions** (`deck.ts:39-48,307-318`) | Interleave; rank by predicted appeal | Adds are what the group actually wants. Round-robin by member stops one person's list from flooding a batch | Suggestions in a batch always come after adds, so they get fewer fresh-attention yeses. Per-member shuffles only reduce order bias within each group |
 | **Lock the voting method (and batch size, mix) at Start** (`[id]/route.ts:67-81`) | Choose the method after seeing finalists | The host can't pick the rule that favors their spot once the finalists are known | Can't switch to a better-fitting method mid-session |
@@ -493,15 +494,13 @@ Items marked "by inspection" were found by reading the code and have not been re
 | --- | --- |
 | Before `done`, `results.finalists` is readable and is ordered most-yeses-first. The Deciding list and Borda's starting order show that order, so relative yes ranking leaks (not counts). CLAUDE.md says nothing readable before the result may reveal yes counts | `lib/voting.ts:73-77`, `initial_schema.sql:205-207`, `ranking-view.tsx:79` |
 | `restaurants.source` and undealt pool rows are readable by members, so a client can tell an add from a suggestion and see upcoming cards (the spec says cards look the same either way) | `initial_schema.sql:172-174`, `rls-check.mts:664-668` |
-| `finishRanking` writes `scores` before claiming `done`, so scores are briefly readable during `ranking` | `lib/finish-ranking.ts:69-76` |
 
 ### Races and partial failures (by inspection)
 
 | Issue | Where |
 | --- | --- |
-| `dealBatch` claims the new batch before writing the cards and resetting done flags. A client that renders the new batch with an empty deck computes `done` and posts `done-swiping`, which doesn't check the batch number. That member could be marked done for a batch they never saw | `lib/deal.ts:250-277`, `swipe-screen.tsx:98,173-181`, `done-swiping/route.ts:22-33` |
-| Nothing after a claim is transactional. A failure partway through dealing leaves `swiping` with a partial batch; `go-with-it` sets `done` before writing the winner (a failure only logs, and the winner view then shows its fallback) | `lib/deal.ts:257-277`, `go-with-it/route.ts:27-43` |
-| The last ballot and `end-ranking` can both compute and upsert `results`; the last write wins even if its `claimDone` lost | `lib/finish-ranking.ts:69-76` |
+| `done-swiping` doesn't check the batch number. The client refetches the session, the cards and the members separately, so it can briefly hold a new batch number with an empty deck, compute `done` and post. That member could be marked done for a batch they never saw | `swipe-screen.tsx:98,173-181`, `done-swiping/route.ts:22-33` |
+| `finishBatch` claims `swiping → deciding` before it tallies and writes. If the tally, the result write or the automatic deal throws, `done-swiping` returns 500, every retry gets "Picking isn't running", and the group sits in `deciding` with no result | `lib/finish-batch.ts:66-121` |
 | `widen` saves the wider filters before dealing, so a failed deal still leaves them widened | `widen/route.ts:38-57` |
 | Swipes have no status or dealt-card check: a member can write swipes on undealt rows (they count once dealt) or change swipes during `ranking`, which feeds the yes-count tie-break | `initial_schema.sql:181-188`, `lib/finish-ranking.ts:62` |
 | The add cap can overshoot (two adds at 39 → 41); an add racing Start lands undealt and goes into a later batch. Both are documented as accepted | `lib/adds.ts:63-65` |
@@ -521,7 +520,7 @@ Items marked "by inspection" were found by reading the code and have not been re
 ### Untested paths
 
 - No tests for any route handler, any `lib/supabase/*-store.ts` adapter, `lib/session-filters.ts`, `lib/restaurants.ts`, `lib/join-code.ts`, or any React component. `vitest.config.mts` only includes `lib/**/*.test.ts`.
-- The SQL (RLS, the veto trigger, `join_session`, the ready reset) is checked only by `scripts/rls-check.mts`. It runs by hand against the shared dev project, not in CI.
+- The SQL (RLS, the veto trigger, `join_session`, the ready reset, the transition commit functions) is checked only by `scripts/rls-check.mts`. It runs by hand against the shared dev project, not in CI.
 - No end-to-end test of a full session. Concurrency claims rest on the conditional updates above.
 - There are no TODO or FIXME comments in the code.
 

@@ -57,6 +57,9 @@ function memory(seed: { members?: string[]; places?: string[]; swipes?: Swipe[];
       db.cleared += 1;
       db.result = null;
     },
+    async goWithIt() {
+      return false;
+    },
   };
   return { db, store };
 }

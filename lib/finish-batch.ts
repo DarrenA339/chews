@@ -24,6 +24,12 @@ export type FinishStore = {
   setStatus(sessionId: string, status: SessionStatus): Promise<void>;
   saveResult(row: ResultRow): Promise<void>;
   clearResult(sessionId: string): Promise<void>;
+  /**
+   * deciding → done with the single finalist as the winner, in one
+   * transaction (the commit_go_with_it SQL function). False when the session
+   * had moved on; throws, changing nothing, if `winner` is not the only finalist.
+   */
+  goWithIt(sessionId: string, batch: number, winner: string): Promise<boolean>;
 };
 
 export type FinishDeps = {
